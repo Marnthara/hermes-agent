@@ -6,6 +6,7 @@ dispatch, the requirements probe, the detector fire/cooldown loop, and the
 process-wide singleton lifecycle.
 """
 
+import sys
 import time
 import types
 
@@ -105,6 +106,58 @@ def test_requirements_unavailable_without_audio(monkeypatch):
     r = ww.check_wake_word_requirements({"provider": "openwakeword"})
     assert r["available"] is False
     assert r["audio_available"] is False
+
+
+# ── openWakeWord engine (base-model fetch) ───────────────────────────────
+
+
+def _install_fake_openwakeword(monkeypatch):
+    """Swap in a fake ``openwakeword`` so the engine builds with no network.
+
+    Returns a ``calls`` dict recording every ``download_models`` invocation.
+    """
+    calls = {"download": []}
+
+    class _FakeModel:
+        def __init__(self, wakeword_models, inference_framework="onnx"):
+            self.wakeword_models = list(wakeword_models)
+            self.models = {"hey_hermes": object()}
+
+        def predict(self, frame):
+            return {"hey_hermes": 0.0}
+
+        def reset(self):
+            pass
+
+    oww = types.ModuleType("openwakeword")
+    oww.utils = types.SimpleNamespace(
+        download_models=lambda names=[]: calls["download"].append(list(names))
+    )
+    model_mod = types.ModuleType("openwakeword.model")
+    model_mod.Model = _FakeModel
+
+    monkeypatch.setitem(sys.modules, "openwakeword", oww)
+    monkeypatch.setitem(sys.modules, "openwakeword.model", model_mod)
+    monkeypatch.setattr("tools.lazy_deps.ensure", lambda *a, **k: None)
+    return calls
+
+
+def test_openwakeword_ensures_base_models_for_custom_path(monkeypatch):
+    # Regression: a custom ``.onnx`` path used to skip download_models entirely,
+    # so a fresh install crashed at load time on a missing melspectrogram.onnx.
+    # The base feature models must be ensured for a custom path too.
+    calls = _install_fake_openwakeword(monkeypatch)
+    eng = ww._OpenWakeWordEngine(
+        {"provider": "openwakeword", "openwakeword": {"model": "/models/hey_hermes.onnx"}}
+    )
+    assert calls["download"] == [["/models/hey_hermes.onnx"]]
+    assert eng._labels == ["hey_hermes"]
+
+
+def test_openwakeword_fetches_builtin_by_name(monkeypatch):
+    calls = _install_fake_openwakeword(monkeypatch)
+    ww._OpenWakeWordEngine({"provider": "openwakeword", "openwakeword": {"model": "hey_jarvis"}})
+    assert calls["download"] == [["hey_jarvis"]]
 
 
 # ── Detector loop ────────────────────────────────────────────────────────

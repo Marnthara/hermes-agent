@@ -172,17 +172,23 @@ class _OpenWakeWordEngine(_Engine):
         framework = str(sub.get("inference_framework") or "onnx").strip().lower()
         self._threshold = _sensitivity(cfg)
 
-        if _looks_like_path(model_ref):
-            models = [model_ref]
-        else:
-            # Pretrained name (e.g. "hey_jarvis"). Best-effort one-time fetch
-            # of the bundled models; harmless if already present / offline.
-            try:
-                openwakeword.utils.download_models([model_ref])
-            except Exception as e:  # pragma: no cover - network/path dependent
-                logger.debug("openwakeword model download skipped: %s", e)
-            models = [model_ref]
+        # openWakeWord always needs its shared feature-extraction models
+        # (melspectrogram + embedding, plus VAD) present — for a custom ``.onnx``
+        # path just as much as for a built-in name. ``download_models()`` fetches
+        # those base models first on every call, so we must call it even for a
+        # custom model; otherwise a fresh install with a custom "hey hermes"
+        # model crashes at load time with a missing melspectrogram.onnx.
+        # Passing ``model_ref`` additionally pulls a *built-in* pretrained model
+        # when the name matches the catalog (e.g. "hey_jarvis"), and is a
+        # harmless no-op for a custom path (nothing in the catalog matches it).
+        # Best-effort: already-present / offline is fine — a genuinely missing
+        # base model then surfaces as a clear load error below.
+        try:
+            openwakeword.utils.download_models([model_ref])
+        except Exception as e:  # pragma: no cover - network/path dependent
+            logger.debug("openwakeword base-model ensure skipped: %s", e)
 
+        models = [model_ref]
         self._model = Model(wakeword_models=models, inference_framework=framework)
         self._labels = list(self._model.models.keys())
 
