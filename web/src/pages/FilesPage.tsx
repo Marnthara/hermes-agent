@@ -12,6 +12,7 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  LockKeyhole,
   RefreshCw,
   Trash2,
   Upload,
@@ -95,7 +96,8 @@ export default function FilesPage() {
 
   const activePath = listing?.path ?? currentPath ?? "";
   const canChangePath = listing?.can_change_path ?? false;
-  const canUpload = Boolean(activePath) && !uploading;
+  const readOnly = listing?.read_only ?? true;
+  const canUpload = !readOnly && Boolean(activePath) && !uploading;
   const headerPath = displayPath(listing?.locked_root ?? listing?.path ?? currentPath);
 
   const load = useCallback(
@@ -125,9 +127,16 @@ export default function FilesPage() {
 
   useEffect(() => {
     setAfterTitle(
-      <Badge tone="outline" className="max-w-[22rem] truncate text-xs" title={headerPath}>
-        {headerPath}
-      </Badge>,
+      <div className="flex min-w-0 items-center gap-2">
+        <Badge tone="outline" className="max-w-[22rem] truncate text-xs" title={headerPath}>
+          {headerPath}
+        </Badge>
+        {readOnly && (
+          <Badge tone="warning" className="shrink-0 text-xs">
+            Read only
+          </Badge>
+        )}
+      </div>,
     );
     setEnd(
       <div className="flex items-center gap-2">
@@ -147,7 +156,7 @@ export default function FilesPage() {
       setAfterTitle(null);
       setEnd(null);
     };
-  }, [headerPath, load, loading, setAfterTitle, setEnd]);
+  }, [headerPath, load, loading, readOnly, setAfterTitle, setEnd]);
 
   const openDirectory = (entry: ManagedFileEntry) => {
     if (entry.is_directory) {
@@ -165,6 +174,10 @@ export default function FilesPage() {
   };
 
   const createDirectory = async () => {
+    if (readOnly) {
+      showToast("Files are read-only", "error");
+      return;
+    }
     const name = folderName.trim();
     if (!activePath) {
       showToast("Directory unavailable", "error");
@@ -189,6 +202,10 @@ export default function FilesPage() {
   };
 
   const uploadFiles = async (files: FileList | null) => {
+    if (readOnly) {
+      showToast("Files are read-only", "error");
+      return;
+    }
     if (!files?.length) return;
     setUploading(true);
     try {
@@ -246,6 +263,11 @@ export default function FilesPage() {
   };
 
   const confirmDelete = async () => {
+    if (readOnly) {
+      showToast("Files are read-only", "error");
+      setPendingDelete(null);
+      return;
+    }
     if (!pendingDelete) return;
     setDeleting(true);
     try {
@@ -269,8 +291,25 @@ export default function FilesPage() {
         type="file"
         multiple
         className="hidden"
+        disabled={readOnly}
         onChange={(event) => void uploadFiles(event.currentTarget.files)}
       />
+
+      {readOnly && (
+        <div
+          role="status"
+          className="flex items-start gap-3 border border-warning/30 bg-warning/10 px-4 py-3 text-sm"
+        >
+          <LockKeyhole className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+          <div>
+            <div className="font-semibold text-foreground">Read-only mode</div>
+            <div className="text-text-secondary">
+              Browsing and downloads are available. Upload, overwrite, create, and delete are
+              blocked by the server.
+            </div>
+          </div>
+        </div>
+      )}
 
       <div className="flex min-w-0 flex-col gap-3 xl:flex-row xl:items-center xl:justify-between">
         {canChangePath ? (
@@ -297,64 +336,68 @@ export default function FilesPage() {
             {activePath}
           </div>
         )}
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <Button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={!canUpload}
-            size="sm"
-            outlined
-            className="uppercase"
-            prefix={uploading ? <Spinner /> : <Upload />}
-          >
-            Upload
-          </Button>
-          <Button
-            type="button"
-            onClick={() => setCreateDialogOpen(true)}
-            disabled={!activePath}
-            size="sm"
-            outlined
-            className="uppercase"
-            prefix={<FolderPlus />}
-          >
-            Create
-          </Button>
-        </div>
+        {!readOnly && (
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={!canUpload}
+              size="sm"
+              outlined
+              className="uppercase"
+              prefix={uploading ? <Spinner /> : <Upload />}
+            >
+              Upload
+            </Button>
+            <Button
+              type="button"
+              onClick={() => setCreateDialogOpen(true)}
+              disabled={!activePath}
+              size="sm"
+              outlined
+              className="uppercase"
+              prefix={<FolderPlus />}
+            >
+              Create
+            </Button>
+          </div>
+        )}
       </div>
 
-      <button
-        type="button"
-        onClick={() => canUpload && fileInputRef.current?.click()}
-        onDragEnter={handleDragEnter}
-        onDragOver={handleDragOver}
-        onDragLeave={handleDragLeave}
-        onDrop={handleDrop}
-        disabled={!canUpload}
-        aria-label="Upload files"
-        className={`flex min-h-20 w-full min-w-0 items-center justify-between gap-4 border border-dashed px-4 py-3 text-left transition ${
-          draggingFiles
-            ? "border-primary bg-primary/10 text-foreground"
-            : "border-border bg-background/20 text-text-secondary hover:border-text-tertiary hover:bg-background/35"
-        } disabled:cursor-not-allowed disabled:opacity-60`}
-      >
-        <span className="flex min-w-0 items-center gap-3">
-          <span className="flex h-9 w-9 shrink-0 items-center justify-center border border-border bg-background/45 text-text-tertiary">
-            {uploading ? <Spinner /> : <Upload className="h-4 w-4" />}
-          </span>
-          <span className="min-w-0">
-            <span className="block text-sm font-semibold uppercase tracking-[0.08em] text-foreground">
-              {uploading ? "Uploading" : draggingFiles ? "Release to upload" : "Drop files here"}
+      {!readOnly && (
+        <button
+          type="button"
+          onClick={() => canUpload && fileInputRef.current?.click()}
+          onDragEnter={handleDragEnter}
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
+          onDrop={handleDrop}
+          disabled={!canUpload}
+          aria-label="Upload files"
+          className={`flex min-h-20 w-full min-w-0 items-center justify-between gap-4 border border-dashed px-4 py-3 text-left transition ${
+            draggingFiles
+              ? "border-primary bg-primary/10 text-foreground"
+              : "border-border bg-background/20 text-text-secondary hover:border-text-tertiary hover:bg-background/35"
+          } disabled:cursor-not-allowed disabled:opacity-60`}
+        >
+          <span className="flex min-w-0 items-center gap-3">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center border border-border bg-background/45 text-text-tertiary">
+              {uploading ? <Spinner /> : <Upload className="h-4 w-4" />}
             </span>
-            <span className="block truncate font-mono text-xs text-text-secondary" title={activePath}>
-              {activePath || "Loading"}
+            <span className="min-w-0">
+              <span className="block text-sm font-semibold uppercase tracking-[0.08em] text-foreground">
+                {uploading ? "Uploading" : draggingFiles ? "Release to upload" : "Drop files here"}
+              </span>
+              <span className="block truncate font-mono text-xs text-text-secondary" title={activePath}>
+                {activePath || "Loading"}
+              </span>
             </span>
           </span>
-        </span>
-        <span className="hidden shrink-0 text-xs font-semibold uppercase tracking-[0.08em] text-text-tertiary sm:block">
-          Choose files
-        </span>
-      </button>
+          <span className="hidden shrink-0 text-xs font-semibold uppercase tracking-[0.08em] text-text-tertiary sm:block">
+            Choose files
+          </span>
+        </button>
+      )}
 
       <Card className="min-w-0 max-w-full overflow-hidden">
         <CardContent className="overflow-x-auto p-0">
@@ -438,16 +481,18 @@ export default function FilesPage() {
                       <Download />
                     </Button>
                   )}
-                  <Button
-                    ghost
-                    size="icon"
-                    type="button"
-                    onClick={() => setPendingDelete(entry)}
-                    aria-label={`Delete ${entry.name}`}
-                    className="text-destructive hover:text-destructive"
-                  >
-                    <Trash2 />
-                  </Button>
+                  {!readOnly && (
+                    <Button
+                      ghost
+                      size="icon"
+                      type="button"
+                      onClick={() => setPendingDelete(entry)}
+                      aria-label={`Delete ${entry.name}`}
+                      className="text-destructive hover:text-destructive"
+                    >
+                      <Trash2 />
+                    </Button>
+                  )}
                 </span>
               </div>
             ))

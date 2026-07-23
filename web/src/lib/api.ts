@@ -1965,6 +1965,7 @@ export interface ManagedFilesResponse {
   parent: string | null;
   locked_root: string | null;
   can_change_path: boolean;
+  read_only: boolean;
   entries: ManagedFileEntry[];
 }
 
@@ -1977,6 +1978,7 @@ export interface ManagedFileReadResponse {
   root: string | null;
   locked_root: string | null;
   can_change_path: boolean;
+  read_only: boolean;
 }
 
 export interface ManagedFileWriteResponse {
@@ -1986,6 +1988,7 @@ export interface ManagedFileWriteResponse {
   root: string | null;
   locked_root: string | null;
   can_change_path: boolean;
+  read_only: boolean;
 }
 
 export interface AnalyticsDailyEntry {

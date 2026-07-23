@@ -1311,6 +1311,7 @@ class ManagedFilesPolicy:
     default_path: Path
     locked_root: Path | None
     can_change_path: bool
+    read_only: bool
 
 
 _FS_READDIR_HIDDEN = {
@@ -1725,11 +1726,35 @@ def _dashboard_local_update_managed_externally() -> bool:
     return True
 
 
+def _managed_files_read_only() -> bool:
+    """Return the Files mutation policy, failing closed on invalid config.
+
+    Only the literal boolean ``false`` at ``dashboard.files.read_only`` opts
+    into writes. Missing, malformed, or string-valued settings preserve the
+    safe read-only default.
+    """
+    try:
+        config = load_config()
+    except Exception:
+        return True
+    dashboard = config.get("dashboard") if isinstance(config, dict) else None
+    files = dashboard.get("files") if isinstance(dashboard, dict) else None
+    if not isinstance(files, dict):
+        return True
+    return files.get("read_only", True) is not False
+
+
 def _managed_files_policy(request: Request, *, create_root: bool = True) -> ManagedFilesPolicy:
+    read_only = _managed_files_read_only()
     raw_forced_root = os.environ.get(_MANAGED_FILES_ROOT_ENV, "").strip()
     if raw_forced_root:
         root = _ensure_managed_root(raw_forced_root) if create_root else _canonical_path(Path(raw_forced_root))
-        return ManagedFilesPolicy(default_path=root, locked_root=root, can_change_path=False)
+        return ManagedFilesPolicy(
+            default_path=root,
+            locked_root=root,
+            can_change_path=False,
+            read_only=read_only,
+        )
 
     # Remote/OAuth access does not imply a hosted container. Users can expose a
     # local dashboard through the auth gate (for example a macOS launchd install)
@@ -1738,10 +1763,20 @@ def _managed_files_policy(request: Request, *, create_root: bool = True) -> Mana
     # (the container/hosted layout) or when HERMES_DASHBOARD_FILES_ROOT is set.
     if _default_hermes_root_is_opt_data():
         root = _ensure_managed_root(_HOSTED_MANAGED_FILES_ROOT) if create_root else _HOSTED_MANAGED_FILES_ROOT
-        return ManagedFilesPolicy(default_path=root, locked_root=root, can_change_path=False)
+        return ManagedFilesPolicy(
+            default_path=root,
+            locked_root=root,
+            can_change_path=False,
+            read_only=read_only,
+        )
 
     home = _canonical_path(Path.home())
-    return ManagedFilesPolicy(default_path=home, locked_root=None, can_change_path=True)
+    return ManagedFilesPolicy(
+        default_path=home,
+        locked_root=None,
+        can_change_path=True,
+        read_only=read_only,
+    )
 
 
 def _resolve_managed_path(
@@ -1751,6 +1786,14 @@ def _resolve_managed_path(
     for_write: bool = False,
 ) -> tuple[ManagedFilesPolicy, Path, str]:
     policy = _managed_files_policy(request)
+    if for_write and policy.read_only:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Files are read-only; set dashboard.files.read_only to false "
+                "to enable changes"
+            ),
+        )
     text = _path_text(raw_path)
     root = policy.locked_root
 
@@ -1788,6 +1831,7 @@ def _managed_response_meta(policy: ManagedFilesPolicy) -> Dict[str, Any]:
         "root": locked_root,
         "locked_root": locked_root,
         "can_change_path": policy.can_change_path,
+        "read_only": policy.read_only,
     }
 
 
@@ -2143,7 +2187,11 @@ async def create_managed_directory(payload: ManagedDirectoryCreate, request: Req
 
 @app.delete("/api/files")
 async def delete_managed_file(payload: ManagedFileDelete, request: Request):
-    policy, target, display_path = _resolve_managed_path(payload.path, request)
+    policy, target, display_path = _resolve_managed_path(
+        payload.path,
+        request,
+        for_write=True,
+    )
     if policy.locked_root is not None and target == policy.locked_root:
         raise HTTPException(status_code=400, detail="Cannot delete the managed files root")
     if target.parent == target:

@@ -41,6 +41,7 @@ def _close_client(client):
 def forced_files_client(monkeypatch, tmp_path):
     root = tmp_path / "data"
     monkeypatch.setenv("HERMES_DASHBOARD_FILES_ROOT", str(root))
+    monkeypatch.setattr(web_server, "_managed_files_read_only", lambda: False)
 
     client, prev_auth_required, prev_bound_host = _client_with_app_state()
     try:
@@ -57,10 +58,75 @@ def local_files_client(monkeypatch, tmp_path):
     monkeypatch.delenv("HERMES_DASHBOARD_FILES_ROOT", raising=False)
     monkeypatch.delenv("HERMES_HOME", raising=False)
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(web_server, "_managed_files_read_only", lambda: False)
 
     client, prev_auth_required, prev_bound_host = _client_with_app_state()
     try:
         yield client, home
+    finally:
+        _close_client(client)
+        _restore_app_state(prev_auth_required, prev_bound_host)
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        ({}, True),
+        ({"dashboard": {}}, True),
+        ({"dashboard": {"files": {}}}, True),
+        ({"dashboard": {"files": {"read_only": "false"}}}, True),
+        ({"dashboard": {"files": {"read_only": False}}}, False),
+    ],
+)
+def test_managed_files_read_only_config_fails_closed(monkeypatch, config, expected):
+    monkeypatch.setattr(web_server, "load_config", lambda: config)
+    assert web_server._managed_files_read_only() is expected
+
+
+def test_managed_files_default_read_only_blocks_every_mutation(monkeypatch, tmp_path):
+    root = tmp_path / "data"
+    root.mkdir()
+    existing = root / "keep.txt"
+    existing.write_text("keep")
+    monkeypatch.setenv("HERMES_DASHBOARD_FILES_ROOT", str(root))
+    monkeypatch.setattr(web_server, "load_config", lambda: {})
+
+    client, prev_auth_required, prev_bound_host = _client_with_app_state()
+    try:
+        listing = client.get("/api/files")
+        assert listing.status_code == 200
+        assert listing.json()["read_only"] is True
+
+        readable = client.get("/api/files/read", params={"path": str(existing)})
+        assert readable.status_code == 200
+        assert readable.json()["read_only"] is True
+
+        upload = client.post(
+            "/api/files/upload",
+            json={
+                "path": str(root / "new.txt"),
+                "data_url": "data:text/plain;base64,bmV3",
+            },
+        )
+        stream_upload = client.post(
+            "/api/files/upload-stream",
+            data={"path": str(root / "stream.txt"), "overwrite": "true"},
+            files={"file": ("stream.txt", b"new", "text/plain")},
+        )
+        mkdir = client.post("/api/files/mkdir", json={"path": str(root / "folder")})
+        delete = client.request(
+            "DELETE",
+            "/api/files",
+            json={"path": str(existing)},
+        )
+
+        for response in (upload, stream_upload, mkdir, delete):
+            assert response.status_code == 403
+            assert "read-only" in response.json()["detail"]
+        assert existing.read_text() == "keep"
+        assert not (root / "new.txt").exists()
+        assert not (root / "stream.txt").exists()
+        assert not (root / "folder").exists()
     finally:
         _close_client(client)
         _restore_app_state(prev_auth_required, prev_bound_host)
@@ -81,6 +147,7 @@ def test_forced_root_file_upload_list_read_delete_roundtrip(forced_files_client)
     assert created.json()["entry"]["path"] == str(file_path)
     assert created.json()["locked_root"] == str(root)
     assert created.json()["can_change_path"] is False
+    assert created.json()["read_only"] is False
     assert file_path.read_text() == "hello"
 
     listing = client.get("/api/files", params={"path": str(root / "out")})

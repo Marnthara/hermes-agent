@@ -2010,6 +2010,12 @@ DEFAULT_CONFIG = {
     # Web dashboard settings
     "dashboard": {
         "theme": "default",  # Dashboard visual theme: "default", "midnight", "ember", "mono", "cyberpunk", "rose"
+        # The Files tab can browse and download by default, but every mutating
+        # endpoint stays locked until the operator deliberately opts in here.
+        # This is enforced by the backend, not only by hidden UI controls.
+        "files": {
+            "read_only": True,
+        },
         # Process-isolation rollout controls. Runtime reads these through the
         # raw config loader, so tui_gateway.server also owns explicit defaults.
         "turn_isolation": False,
