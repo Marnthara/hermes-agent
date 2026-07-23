@@ -37,6 +37,23 @@ def _close_client(client):
         close()
 
 
+def _safety_unlock(client):
+    response = client.post("/api/files/safety-unlock", json={"confirm": True})
+    assert response.status_code == 200, response.text
+    token = response.json()["unlock_token"]
+    client.headers[web_server._MANAGED_FILES_UNLOCK_HEADER_NAME] = token
+    return token
+
+
+@pytest.fixture(autouse=True)
+def clear_files_safety_unlocks():
+    with web_server._MANAGED_FILES_UNLOCKS_LOCK:
+        web_server._MANAGED_FILES_UNLOCKS.clear()
+    yield
+    with web_server._MANAGED_FILES_UNLOCKS_LOCK:
+        web_server._MANAGED_FILES_UNLOCKS.clear()
+
+
 @pytest.fixture
 def forced_files_client(monkeypatch, tmp_path):
     root = tmp_path / "data"
@@ -45,6 +62,7 @@ def forced_files_client(monkeypatch, tmp_path):
 
     client, prev_auth_required, prev_bound_host = _client_with_app_state()
     try:
+        _safety_unlock(client)
         yield client, root
     finally:
         _close_client(client)
@@ -62,6 +80,7 @@ def local_files_client(monkeypatch, tmp_path):
 
     client, prev_auth_required, prev_bound_host = _client_with_app_state()
     try:
+        _safety_unlock(client)
         yield client, home
     finally:
         _close_client(client)
@@ -83,19 +102,25 @@ def test_managed_files_read_only_config_fails_closed(monkeypatch, config, expect
     assert web_server._managed_files_read_only() is expected
 
 
-def test_managed_files_default_read_only_blocks_every_mutation(monkeypatch, tmp_path):
+def test_default_config_permits_only_safety_unlock():
+    assert web_server.DEFAULT_CONFIG["dashboard"]["files"]["read_only"] is False
+
+
+def test_managed_files_default_safety_lock_blocks_every_mutation(monkeypatch, tmp_path):
     root = tmp_path / "data"
     root.mkdir()
     existing = root / "keep.txt"
     existing.write_text("keep")
     monkeypatch.setenv("HERMES_DASHBOARD_FILES_ROOT", str(root))
-    monkeypatch.setattr(web_server, "load_config", lambda: {})
+    monkeypatch.setattr(web_server, "_managed_files_read_only", lambda: False)
 
     client, prev_auth_required, prev_bound_host = _client_with_app_state()
     try:
         listing = client.get("/api/files")
         assert listing.status_code == 200
         assert listing.json()["read_only"] is True
+        assert listing.json()["write_unlock_allowed"] is True
+        assert listing.json()["unlock_expires_at"] is None
 
         readable = client.get("/api/files/read", params={"path": str(existing)})
         assert readable.status_code == 200
@@ -132,6 +157,120 @@ def test_managed_files_default_read_only_blocks_every_mutation(monkeypatch, tmp_
         _restore_app_state(prev_auth_required, prev_bound_host)
 
 
+def test_safety_unlock_requires_confirmation_and_is_page_scoped(monkeypatch, tmp_path):
+    root = tmp_path / "data"
+    root.mkdir()
+    monkeypatch.setenv("HERMES_DASHBOARD_FILES_ROOT", str(root))
+    monkeypatch.setattr(web_server, "_managed_files_read_only", lambda: False)
+
+    client, prev_auth_required, prev_bound_host = _client_with_app_state()
+    try:
+        rejected = client.post("/api/files/safety-unlock", json={"confirm": False})
+        assert rejected.status_code == 400
+
+        unlocked = client.post("/api/files/safety-unlock", json={"confirm": True})
+        assert unlocked.status_code == 200
+        assert unlocked.headers["cache-control"] == "no-store"
+        body = unlocked.json()
+        assert body["ttl_seconds"] == web_server._MANAGED_FILES_UNLOCK_TTL_SECONDS
+        assert body["expires_at"] > 0
+        token = body["unlock_token"]
+
+        # A refresh/new page has no capability header and therefore remains locked.
+        assert client.get("/api/files").json()["read_only"] is True
+
+        headers = {web_server._MANAGED_FILES_UNLOCK_HEADER_NAME: token}
+        unlocked_listing = client.get("/api/files", headers=headers)
+        assert unlocked_listing.status_code == 200
+        assert unlocked_listing.json()["read_only"] is False
+        assert unlocked_listing.json()["unlock_expires_at"] == pytest.approx(
+            body["expires_at"]
+        )
+
+        del client.headers[web_server._SESSION_HEADER_NAME]
+        capability_only = client.post(
+            "/api/files/mkdir",
+            headers=headers,
+            json={"path": str(root / "unauthorized")},
+        )
+        assert capability_only.status_code == 401
+        assert not (root / "unauthorized").exists()
+        client.headers[web_server._SESSION_HEADER_NAME] = web_server._SESSION_TOKEN
+
+        target = root / "created.txt"
+        created = client.post(
+            "/api/files/upload",
+            headers=headers,
+            json={
+                "path": str(target),
+                "data_url": "data:text/plain;base64,Y3JlYXRlZA==",
+            },
+        )
+        assert created.status_code == 200
+        assert target.read_text() == "created"
+
+        locked = client.post("/api/files/safety-lock", headers=headers)
+        assert locked.status_code == 200
+        assert locked.json()["read_only"] is True
+        assert client.get("/api/files", headers=headers).json()["read_only"] is True
+        blocked = client.post(
+            "/api/files/mkdir",
+            headers=headers,
+            json={"path": str(root / "blocked")},
+        )
+        assert blocked.status_code == 403
+        assert not (root / "blocked").exists()
+    finally:
+        _close_client(client)
+        _restore_app_state(prev_auth_required, prev_bound_host)
+
+
+def test_safety_unlock_expires_server_side(monkeypatch, tmp_path):
+    root = tmp_path / "data"
+    root.mkdir()
+    monkeypatch.setenv("HERMES_DASHBOARD_FILES_ROOT", str(root))
+    monkeypatch.setattr(web_server, "_managed_files_read_only", lambda: False)
+
+    client, prev_auth_required, prev_bound_host = _client_with_app_state()
+    try:
+        token = _safety_unlock(client)
+        digest = web_server._managed_files_unlock_digest(token)
+        with web_server._MANAGED_FILES_UNLOCKS_LOCK:
+            web_server._MANAGED_FILES_UNLOCKS[digest] = (0.0, 0.0)
+
+        listing = client.get("/api/files")
+        assert listing.status_code == 200
+        assert listing.json()["read_only"] is True
+        blocked = client.post(
+            "/api/files/mkdir",
+            json={"path": str(root / "expired")},
+        )
+        assert blocked.status_code == 403
+        assert not (root / "expired").exists()
+    finally:
+        _close_client(client)
+        _restore_app_state(prev_auth_required, prev_bound_host)
+
+
+def test_configured_read_only_disables_safety_unlock(monkeypatch, tmp_path):
+    root = tmp_path / "data"
+    root.mkdir()
+    monkeypatch.setenv("HERMES_DASHBOARD_FILES_ROOT", str(root))
+    monkeypatch.setattr(web_server, "_managed_files_read_only", lambda: True)
+
+    client, prev_auth_required, prev_bound_host = _client_with_app_state()
+    try:
+        listing = client.get("/api/files")
+        assert listing.status_code == 200
+        assert listing.json()["read_only"] is True
+        assert listing.json()["write_unlock_allowed"] is False
+        unlock = client.post("/api/files/safety-unlock", json={"confirm": True})
+        assert unlock.status_code == 403
+    finally:
+        _close_client(client)
+        _restore_app_state(prev_auth_required, prev_bound_host)
+
+
 def test_forced_root_file_upload_list_read_delete_roundtrip(forced_files_client):
     client, root = forced_files_client
     file_path = root / "out" / "hello.txt"
@@ -148,6 +287,8 @@ def test_forced_root_file_upload_list_read_delete_roundtrip(forced_files_client)
     assert created.json()["locked_root"] == str(root)
     assert created.json()["can_change_path"] is False
     assert created.json()["read_only"] is False
+    assert created.json()["write_unlock_allowed"] is True
+    assert created.json()["unlock_expires_at"] is not None
     assert file_path.read_text() == "hello"
 
     listing = client.get("/api/files", params={"path": str(root / "out")})
@@ -538,7 +679,10 @@ def test_stream_upload_cleans_temp_on_cancellation(forced_files_client):
         async def close(self):
             return None
 
-    request = SimpleNamespace()
+    request = SimpleNamespace(headers={
+        web_server._MANAGED_FILES_UNLOCK_HEADER_NAME:
+            _client.headers[web_server._MANAGED_FILES_UNLOCK_HEADER_NAME]
+    })
 
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(

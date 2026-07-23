@@ -13,6 +13,7 @@ import {
   FolderOpen,
   FolderPlus,
   LockKeyhole,
+  LockOpen,
   RefreshCw,
   Trash2,
   Upload,
@@ -92,30 +93,43 @@ export default function FilesPage() {
   const [deleting, setDeleting] = useState(false);
   const [folderName, setFolderName] = useState("");
   const [pendingDelete, setPendingDelete] = useState<ManagedFileEntry | null>(null);
+  const [unlockDialogOpen, setUnlockDialogOpen] = useState(false);
+  const [unlocking, setUnlocking] = useState(false);
+  const [locking, setLocking] = useState(false);
+  const [unlockToken, setUnlockToken] = useState<string | null>(null);
+  const [unlockExpiresAt, setUnlockExpiresAt] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const activePath = listing?.path ?? currentPath ?? "";
   const canChangePath = listing?.can_change_path ?? false;
   const readOnly = listing?.read_only ?? true;
-  const canUpload = !readOnly && Boolean(activePath) && !uploading;
+  const writeUnlockAllowed = listing?.write_unlock_allowed ?? false;
+  const canUpload = !readOnly && Boolean(unlockToken) && Boolean(activePath) && !uploading;
   const headerPath = displayPath(listing?.locked_root ?? listing?.path ?? currentPath);
+  const unlockUntil = unlockExpiresAt ? DATE_FORMAT.format(unlockExpiresAt) : null;
 
   const load = useCallback(
-    async (path = currentPath) => {
+    async (path = currentPath, token: string | null = unlockToken) => {
       setLoading(true);
       setError(null);
       try {
-        const result = await api.listFiles(path);
+        const result = await api.listFiles(path, token ?? undefined);
         setListing(result);
         setCurrentPath(result.path);
         setPathInput(result.path);
+        if (token && result.read_only) {
+          setUnlockToken(null);
+          setUnlockExpiresAt(null);
+        } else if (token && result.unlock_expires_at) {
+          setUnlockExpiresAt(result.unlock_expires_at * 1000);
+        }
       } catch (e) {
         setError(String(e));
       } finally {
         setLoading(false);
       }
     },
-    [currentPath],
+    [currentPath, unlockToken],
   );
 
   useEffect(() => {
@@ -126,16 +140,26 @@ export default function FilesPage() {
   }, [currentPath]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
+    if (!unlockToken || !unlockExpiresAt) return;
+    const timeout = window.setTimeout(() => {
+      setUnlockToken(null);
+      setUnlockExpiresAt(null);
+      setPendingDelete(null);
+      setCreateDialogOpen(false);
+      void load(currentPath, null);
+    }, Math.max(0, unlockExpiresAt - Date.now()));
+    return () => window.clearTimeout(timeout);
+  }, [currentPath, load, unlockExpiresAt, unlockToken]);
+
+  useEffect(() => {
     setAfterTitle(
       <div className="flex min-w-0 items-center gap-2">
         <Badge tone="outline" className="max-w-[22rem] truncate text-xs" title={headerPath}>
           {headerPath}
         </Badge>
-        {readOnly && (
-          <Badge tone="warning" className="shrink-0 text-xs">
-            Read only
-          </Badge>
-        )}
+        <Badge tone={readOnly ? "warning" : "destructive"} className="shrink-0 text-xs">
+          {readOnly ? "Safety locked" : "Changes unlocked"}
+        </Badge>
       </div>,
     );
     setEnd(
@@ -158,6 +182,40 @@ export default function FilesPage() {
     };
   }, [headerPath, load, loading, readOnly, setAfterTitle, setEnd]);
 
+  const safetyUnlock = async () => {
+    setUnlocking(true);
+    try {
+      const result = await api.safetyUnlockFiles();
+      setUnlockToken(result.unlock_token);
+      setUnlockExpiresAt(result.expires_at * 1000);
+      setUnlockDialogOpen(false);
+      showToast("File changes unlocked temporarily", "success");
+      await load(currentPath, result.unlock_token);
+    } catch (e) {
+      showToast(`Unlock failed: ${e}`, "error");
+    } finally {
+      setUnlocking(false);
+    }
+  };
+
+  const safetyLock = async () => {
+    const token = unlockToken;
+    setLocking(true);
+    setUnlockToken(null);
+    setUnlockExpiresAt(null);
+    setPendingDelete(null);
+    setCreateDialogOpen(false);
+    try {
+      if (token) await api.safetyLockFiles(token);
+      showToast("File changes locked", "success");
+    } catch (e) {
+      showToast(`Lock request failed; this page is locked locally: ${e}`, "error");
+    } finally {
+      await load(currentPath, null);
+      setLocking(false);
+    }
+  };
+
   const openDirectory = (entry: ManagedFileEntry) => {
     if (entry.is_directory) {
       setCurrentPath(entry.path);
@@ -174,8 +232,8 @@ export default function FilesPage() {
   };
 
   const createDirectory = async () => {
-    if (readOnly) {
-      showToast("Files are read-only", "error");
+    if (readOnly || !unlockToken) {
+      showToast("Files are safety-locked", "error");
       return;
     }
     const name = folderName.trim();
@@ -189,7 +247,7 @@ export default function FilesPage() {
     }
     setCreating(true);
     try {
-      await api.createDirectory(joinPath(activePath, name));
+      await api.createDirectory(joinPath(activePath, name), unlockToken);
       setFolderName("");
       setCreateDialogOpen(false);
       showToast("Folder created", "success");
@@ -202,15 +260,15 @@ export default function FilesPage() {
   };
 
   const uploadFiles = async (files: FileList | null) => {
-    if (readOnly) {
-      showToast("Files are read-only", "error");
+    if (readOnly || !unlockToken) {
+      showToast("Files are safety-locked", "error");
       return;
     }
     if (!files?.length) return;
     setUploading(true);
     try {
       for (const file of Array.from(files)) {
-        await api.uploadFile(joinPath(activePath, file.name), file, true);
+        await api.uploadFile(joinPath(activePath, file.name), file, unlockToken, true);
       }
       showToast(`${files.length} file${files.length === 1 ? "" : "s"} uploaded`, "success");
       await load();
@@ -263,15 +321,15 @@ export default function FilesPage() {
   };
 
   const confirmDelete = async () => {
-    if (readOnly) {
-      showToast("Files are read-only", "error");
+    if (readOnly || !unlockToken) {
+      showToast("Files are safety-locked", "error");
       setPendingDelete(null);
       return;
     }
     if (!pendingDelete) return;
     setDeleting(true);
     try {
-      await api.deleteFile(pendingDelete.path, pendingDelete.is_directory);
+      await api.deleteFile(pendingDelete.path, pendingDelete.is_directory, unlockToken);
       showToast("Deleted", "success");
       setPendingDelete(null);
       await load();
@@ -295,19 +353,62 @@ export default function FilesPage() {
         onChange={(event) => void uploadFiles(event.currentTarget.files)}
       />
 
-      {readOnly && (
+      {readOnly ? (
         <div
           role="status"
-          className="flex items-start gap-3 border border-warning/30 bg-warning/10 px-4 py-3 text-sm"
+          className="flex flex-col gap-3 border border-warning/30 bg-warning/10 px-4 py-3 text-sm sm:flex-row sm:items-center sm:justify-between"
         >
-          <LockKeyhole className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
-          <div>
-            <div className="font-semibold text-foreground">Read-only mode</div>
-            <div className="text-text-secondary">
-              Browsing and downloads are available. Upload, overwrite, create, and delete are
-              blocked by the server.
+          <div className="flex items-start gap-3">
+            <LockKeyhole className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
+            <div>
+              <div className="font-semibold text-foreground">Safety Lock is on</div>
+              <div className="text-text-secondary">
+                {writeUnlockAllowed
+                  ? "Browsing and downloads are available. Unlock temporarily to upload, overwrite, create, or delete."
+                  : "Browsing and downloads are available. File changes are disabled by configuration."}
+              </div>
             </div>
           </div>
+          {writeUnlockAllowed && (
+            <Button
+              type="button"
+              size="sm"
+              outlined
+              className="shrink-0 uppercase"
+              prefix={<LockOpen />}
+              onClick={() => setUnlockDialogOpen(true)}
+              disabled={unlocking || locking}
+            >
+              Safety Unlock
+            </Button>
+          )}
+        </div>
+      ) : (
+        <div
+          role="status"
+          className="flex flex-col gap-3 border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div className="flex items-start gap-3">
+            <LockOpen className="mt-0.5 h-4 w-4 shrink-0 text-destructive" />
+            <div>
+              <div className="font-semibold text-foreground">File changes are unlocked</div>
+              <div className="text-text-secondary">
+                Upload, overwrite, create, and delete are enabled
+                {unlockUntil ? ` until ${unlockUntil}` : " temporarily"}.
+              </div>
+            </div>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            outlined
+            className="shrink-0 uppercase"
+            prefix={locking ? <Spinner /> : <LockKeyhole />}
+            onClick={() => void safetyLock()}
+            disabled={locking}
+          >
+            Lock now
+          </Button>
         </div>
       )}
 
@@ -501,6 +602,41 @@ export default function FilesPage() {
       </Card>
 
       <PluginSlot name="files:bottom" />
+
+      <Dialog
+        open={unlockDialogOpen}
+        onOpenChange={(open) => {
+          if (!unlocking) setUnlockDialogOpen(open);
+        }}
+      >
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Unlock file changes?</DialogTitle>
+            <DialogDescription>
+              Upload, overwrite, create, and delete will be enabled for five minutes. Refreshing
+              this page or restarting the dashboard returns it to Safety Lock.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              type="button"
+              outlined
+              onClick={() => setUnlockDialogOpen(false)}
+              disabled={unlocking}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              onClick={() => void safetyUnlock()}
+              disabled={unlocking}
+              prefix={unlocking ? <Spinner /> : <LockOpen />}
+            >
+              Safety Unlock
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog
         open={createDialogOpen}

@@ -35,6 +35,7 @@ declare global {
   }
 }
 const SESSION_HEADER = "X-Hermes-Session-Token";
+const FILES_UNLOCK_HEADER = "X-Hermes-Files-Unlock";
 
 function setSessionHeader(headers: Headers, token: string): void {
   if (!headers.has(SESSION_HEADER)) {
@@ -422,15 +423,28 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ older_than_days, source, profile: profile || undefined }),
     }),
-  listFiles: (path?: string) => {
+  listFiles: (path?: string, unlockToken?: string) => {
     const query = path ? `?path=${encodeURIComponent(path)}` : "";
-    return fetchJSON<ManagedFilesResponse>(`/api/files${query}`);
+    return fetchJSON<ManagedFilesResponse>(`/api/files${query}`, {
+      headers: unlockToken ? { [FILES_UNLOCK_HEADER]: unlockToken } : undefined,
+    });
   },
   readFile: (path: string) =>
     fetchJSON<ManagedFileReadResponse>(
       `/api/files/read?path=${encodeURIComponent(path)}`,
     ),
-  uploadFile: (path: string, file: File, overwrite = true) => {
+  safetyUnlockFiles: () =>
+    fetchJSON<ManagedFilesSafetyUnlockResponse>("/api/files/safety-unlock", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm: true }),
+    }),
+  safetyLockFiles: (unlockToken: string) =>
+    fetchJSON<{ ok: boolean; read_only: boolean }>("/api/files/safety-lock", {
+      method: "POST",
+      headers: { [FILES_UNLOCK_HEADER]: unlockToken },
+    }),
+  uploadFile: (path: string, file: File, unlockToken: string, overwrite = true) => {
     // Stream the raw bytes as multipart/form-data. Do NOT set Content-Type —
     // the browser adds the multipart boundary automatically. Sending the file
     // as base64 JSON (the old path) inflated the body ~33%, buffered the whole
@@ -442,19 +456,26 @@ export const api = {
     form.append("file", file, file.name);
     return fetchJSON<ManagedFileWriteResponse>("/api/files/upload-stream", {
       method: "POST",
+      headers: { [FILES_UNLOCK_HEADER]: unlockToken },
       body: form,
     });
   },
-  createDirectory: (path: string) =>
+  createDirectory: (path: string, unlockToken: string) =>
     fetchJSON<ManagedFileWriteResponse>("/api/files/mkdir", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        [FILES_UNLOCK_HEADER]: unlockToken,
+      },
       body: JSON.stringify({ path }),
     }),
-  deleteFile: (path: string, recursive = false) =>
+  deleteFile: (path: string, recursive: boolean, unlockToken: string) =>
     fetchJSON<{ ok: boolean; path: string }>("/api/files", {
       method: "DELETE",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        [FILES_UNLOCK_HEADER]: unlockToken,
+      },
       body: JSON.stringify({ path, recursive }),
     }),
   getLogs: (params: { file?: string; lines?: number; level?: string; component?: string }) => {
@@ -1966,6 +1987,8 @@ export interface ManagedFilesResponse {
   locked_root: string | null;
   can_change_path: boolean;
   read_only: boolean;
+  write_unlock_allowed: boolean;
+  unlock_expires_at: number | null;
   entries: ManagedFileEntry[];
 }
 
@@ -1979,6 +2002,8 @@ export interface ManagedFileReadResponse {
   locked_root: string | null;
   can_change_path: boolean;
   read_only: boolean;
+  write_unlock_allowed: boolean;
+  unlock_expires_at: number | null;
 }
 
 export interface ManagedFileWriteResponse {
@@ -1989,6 +2014,15 @@ export interface ManagedFileWriteResponse {
   locked_root: string | null;
   can_change_path: boolean;
   read_only: boolean;
+  write_unlock_allowed: boolean;
+  unlock_expires_at: number | null;
+}
+
+export interface ManagedFilesSafetyUnlockResponse {
+  ok: boolean;
+  unlock_token: string;
+  expires_at: number;
+  ttl_seconds: number;
 }
 
 export interface AnalyticsDailyEntry {

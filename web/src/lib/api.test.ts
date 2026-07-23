@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "./api";
 
 const SESSION_HEADER = "X-Hermes-Session-Token";
+const FILES_UNLOCK_HEADER = "X-Hermes-Files-Unlock";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -101,6 +102,50 @@ describe("api OAuth helpers", () => {
       const init = call[1] as RequestInit;
       expect(init.credentials).toBe("include");
       expect((init.headers as Headers).has(SESSION_HEADER)).toBe(false);
+    }
+  });
+});
+
+describe("api Files Safety Unlock", () => {
+  it("requests a confirmed short-lived unlock", async () => {
+    vi.stubGlobal("window", { __HERMES_SESSION_TOKEN__: "loopback-token" });
+    const fetchMock = jsonFetchMock({
+      ok: true,
+      unlock_token: "files-capability",
+      expires_at: 123,
+      ttl_seconds: 300,
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await api.safetyUnlockFiles();
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/files/safety-unlock",
+      expect.objectContaining({
+        body: JSON.stringify({ confirm: true }),
+        credentials: "include",
+        method: "POST",
+      }),
+    );
+    const headers = fetchMock.mock.calls[0][1]?.headers as Headers;
+    expect(headers.get(SESSION_HEADER)).toBe("loopback-token");
+    expect(headers.get("Content-Type")).toBe("application/json");
+  });
+
+  it("sends the capability only on Files requests that opt into it", async () => {
+    vi.stubGlobal("window", { __HERMES_SESSION_TOKEN__: "loopback-token" });
+    const fetchMock = jsonFetchMock({ ok: true });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await api.listFiles("/tmp", "files-capability");
+    await api.createDirectory("/tmp/new", "files-capability");
+    await api.deleteFile("/tmp/new", true, "files-capability");
+    await api.safetyLockFiles("files-capability");
+
+    for (const call of fetchMock.mock.calls) {
+      const headers = call[1]?.headers as Headers;
+      expect(headers.get(FILES_UNLOCK_HEADER)).toBe("files-capability");
+      expect(headers.get(SESSION_HEADER)).toBe("loopback-token");
     }
   });
 });

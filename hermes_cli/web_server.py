@@ -943,6 +943,10 @@ class ManagedFileDelete(BaseModel):
     recursive: bool = False
 
 
+class ManagedFilesSafetyUnlock(BaseModel):
+    confirm: bool = False
+
+
 _AUDIO_MIME_EXTENSIONS: Dict[str, str] = {
     "audio/aac": ".aac",
     "audio/flac": ".flac",
@@ -1304,6 +1308,11 @@ _MEDIA_MAX_BYTES = 25 * 1024 * 1024
 _MANAGED_FILES_ROOT_ENV = "HERMES_DASHBOARD_FILES_ROOT"
 _MANAGED_FILE_MAX_BYTES = 100 * 1024 * 1024
 _HOSTED_MANAGED_FILES_ROOT = Path("/opt/data")
+_MANAGED_FILES_UNLOCK_HEADER_NAME = "X-Hermes-Files-Unlock"
+_MANAGED_FILES_UNLOCK_TTL_SECONDS = 5 * 60
+_MANAGED_FILES_UNLOCK_LIMIT = 64
+_MANAGED_FILES_UNLOCKS: dict[str, tuple[float, float]] = {}
+_MANAGED_FILES_UNLOCKS_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -1312,6 +1321,8 @@ class ManagedFilesPolicy:
     locked_root: Path | None
     can_change_path: bool
     read_only: bool
+    write_unlock_allowed: bool
+    unlock_expires_at: float | None
 
 
 _FS_READDIR_HIDDEN = {
@@ -1727,11 +1738,12 @@ def _dashboard_local_update_managed_externally() -> bool:
 
 
 def _managed_files_read_only() -> bool:
-    """Return the Files mutation policy, failing closed on invalid config.
+    """Return whether configuration permanently disables Files writes.
 
-    Only the literal boolean ``false`` at ``dashboard.files.read_only`` opts
-    into writes. Missing, malformed, or string-valued settings preserve the
-    safe read-only default.
+    Only the literal boolean ``false`` at ``dashboard.files.read_only`` permits
+    Safety Unlock. Missing, malformed, or string-valued settings fail closed.
+    Even when this returns False, every page starts safety-locked and needs a
+    short-lived server-issued capability before a mutation is accepted.
     """
     try:
         config = load_config()
@@ -1744,8 +1756,65 @@ def _managed_files_read_only() -> bool:
     return files.get("read_only", True) is not False
 
 
+def _managed_files_unlock_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _purge_managed_files_unlocks(now: float) -> None:
+    expired = [
+        digest
+        for digest, (monotonic_expiry, _wall_expiry) in _MANAGED_FILES_UNLOCKS.items()
+        if monotonic_expiry <= now
+    ]
+    for digest in expired:
+        _MANAGED_FILES_UNLOCKS.pop(digest, None)
+
+
+def _mint_managed_files_unlock() -> tuple[str, float]:
+    token = secrets.token_urlsafe(32)
+    now = time.monotonic()
+    monotonic_expiry = now + _MANAGED_FILES_UNLOCK_TTL_SECONDS
+    wall_expiry = time.time() + _MANAGED_FILES_UNLOCK_TTL_SECONDS
+    digest = _managed_files_unlock_digest(token)
+    with _MANAGED_FILES_UNLOCKS_LOCK:
+        _purge_managed_files_unlocks(now)
+        while len(_MANAGED_FILES_UNLOCKS) >= _MANAGED_FILES_UNLOCK_LIMIT:
+            oldest = min(
+                _MANAGED_FILES_UNLOCKS,
+                key=lambda key: _MANAGED_FILES_UNLOCKS[key][0],
+            )
+            _MANAGED_FILES_UNLOCKS.pop(oldest, None)
+        _MANAGED_FILES_UNLOCKS[digest] = (monotonic_expiry, wall_expiry)
+    return token, wall_expiry
+
+
+def _managed_files_unlock_expires_at(request: Request) -> float | None:
+    headers = getattr(request, "headers", None)
+    token = headers.get(_MANAGED_FILES_UNLOCK_HEADER_NAME, "") if headers is not None else ""
+    if not isinstance(token, str) or not token or len(token) > 256:
+        return None
+    digest = _managed_files_unlock_digest(token)
+    now = time.monotonic()
+    with _MANAGED_FILES_UNLOCKS_LOCK:
+        _purge_managed_files_unlocks(now)
+        entry = _MANAGED_FILES_UNLOCKS.get(digest)
+    return entry[1] if entry is not None else None
+
+
+def _revoke_managed_files_unlock(token: str) -> None:
+    if not token or len(token) > 256:
+        return
+    digest = _managed_files_unlock_digest(token)
+    with _MANAGED_FILES_UNLOCKS_LOCK:
+        _MANAGED_FILES_UNLOCKS.pop(digest, None)
+
+
 def _managed_files_policy(request: Request, *, create_root: bool = True) -> ManagedFilesPolicy:
-    read_only = _managed_files_read_only()
+    write_unlock_allowed = not _managed_files_read_only()
+    unlock_expires_at = (
+        _managed_files_unlock_expires_at(request) if write_unlock_allowed else None
+    )
+    read_only = unlock_expires_at is None
     raw_forced_root = os.environ.get(_MANAGED_FILES_ROOT_ENV, "").strip()
     if raw_forced_root:
         root = _ensure_managed_root(raw_forced_root) if create_root else _canonical_path(Path(raw_forced_root))
@@ -1754,6 +1823,8 @@ def _managed_files_policy(request: Request, *, create_root: bool = True) -> Mana
             locked_root=root,
             can_change_path=False,
             read_only=read_only,
+            write_unlock_allowed=write_unlock_allowed,
+            unlock_expires_at=unlock_expires_at,
         )
 
     # Remote/OAuth access does not imply a hosted container. Users can expose a
@@ -1768,6 +1839,8 @@ def _managed_files_policy(request: Request, *, create_root: bool = True) -> Mana
             locked_root=root,
             can_change_path=False,
             read_only=read_only,
+            write_unlock_allowed=write_unlock_allowed,
+            unlock_expires_at=unlock_expires_at,
         )
 
     home = _canonical_path(Path.home())
@@ -1776,6 +1849,8 @@ def _managed_files_policy(request: Request, *, create_root: bool = True) -> Mana
         locked_root=None,
         can_change_path=True,
         read_only=read_only,
+        write_unlock_allowed=write_unlock_allowed,
+        unlock_expires_at=unlock_expires_at,
     )
 
 
@@ -1787,12 +1862,15 @@ def _resolve_managed_path(
 ) -> tuple[ManagedFilesPolicy, Path, str]:
     policy = _managed_files_policy(request)
     if for_write and policy.read_only:
+        detail = (
+            "Files are read-only by configuration; set dashboard.files.read_only "
+            "to false to permit Safety Unlock"
+            if not policy.write_unlock_allowed
+            else "Files are read-only while Safety Lock is on; use Safety Unlock to enable changes"
+        )
         raise HTTPException(
             status_code=403,
-            detail=(
-                "Files are read-only; set dashboard.files.read_only to false "
-                "to enable changes"
-            ),
+            detail=detail,
         )
     text = _path_text(raw_path)
     root = policy.locked_root
@@ -1832,6 +1910,8 @@ def _managed_response_meta(policy: ManagedFilesPolicy) -> Dict[str, Any]:
         "locked_root": locked_root,
         "can_change_path": policy.can_change_path,
         "read_only": policy.read_only,
+        "write_unlock_allowed": policy.write_unlock_allowed,
+        "unlock_expires_at": policy.unlock_expires_at,
     }
 
 
@@ -1960,6 +2040,38 @@ async def upload_chat_image(payload: ChatImageUpload, profile: Optional[str] = N
         "bytes": len(data),
         "mime_type": mime_type,
     }
+
+
+@app.post("/api/files/safety-unlock")
+async def safety_unlock_managed_files(
+    payload: ManagedFilesSafetyUnlock,
+    response: Response,
+):
+    if payload.confirm is not True:
+        raise HTTPException(status_code=400, detail="Safety Unlock requires confirmation")
+    if _managed_files_read_only():
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Files are read-only by configuration; set dashboard.files.read_only "
+                "to false to permit Safety Unlock"
+            ),
+        )
+    token, expires_at = _mint_managed_files_unlock()
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "ok": True,
+        "unlock_token": token,
+        "expires_at": expires_at,
+        "ttl_seconds": _MANAGED_FILES_UNLOCK_TTL_SECONDS,
+    }
+
+
+@app.post("/api/files/safety-lock")
+async def safety_lock_managed_files(request: Request):
+    token = request.headers.get(_MANAGED_FILES_UNLOCK_HEADER_NAME, "")
+    _revoke_managed_files_unlock(token)
+    return {"ok": True, "read_only": True}
 
 
 @app.get("/api/files")
