@@ -23,8 +23,11 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from agent.inference_gate import (  # noqa: E402
+    GATE_ENVIRONMENT_VARIABLE,
     InferenceDenied,
+    InferenceGateBootstrapError,
     authorize_inference,
+    bootstrap_from_env,
     clear_inference_gate,
     get_inference_gate,
     set_inference_gate,
@@ -169,3 +172,115 @@ class TestEveryProviderPathIsGated:
         direct_delegate_at = body.index("if should_use_direct_api_call(agent):")
         assert gate_at > codex_delegate_at
         assert gate_at > direct_delegate_at
+
+
+GATE_SOURCE = """
+from agent.inference_gate import set_inference_gate
+
+
+def install():
+    set_inference_gate(lambda agent, api_kwargs: {allow})
+"""
+
+
+def write_gate(tmp_path, body=None, *, allow="True", mode=0o600):
+    path = tmp_path / "deployment_gate.py"
+    path.write_text(GATE_SOURCE.format(allow=allow) if body is None else body)
+    path.chmod(mode)
+    tmp_path.chmod(0o700)
+    return path
+
+
+class TestBootstrapDoesNothingUnlessAsked:
+    """An unset variable must leave the upstream data path exactly as it was."""
+
+    def test_an_absent_variable_installs_nothing(self):
+        assert bootstrap_from_env({}) is None
+        assert get_inference_gate() is None
+
+    def test_an_empty_variable_installs_nothing(self):
+        assert bootstrap_from_env({GATE_ENVIRONMENT_VARIABLE: ""}) is None
+        assert get_inference_gate() is None
+
+
+class TestBootstrapInstalls:
+    def test_a_named_gate_is_installed_and_reported(self, tmp_path):
+        path = write_gate(tmp_path)
+        assert bootstrap_from_env({GATE_ENVIRONMENT_VARIABLE: str(path)}) == str(path)
+        assert get_inference_gate() is not None
+
+    def test_the_installed_gate_is_the_one_the_data_path_calls(self, tmp_path):
+        path = write_gate(tmp_path, allow="False")
+        bootstrap_from_env({GATE_ENVIRONMENT_VARIABLE: str(path)})
+        with pytest.raises(InferenceDenied):
+            authorize_inference(agent_stub(), {"model": "m"})
+
+
+class TestBootstrapRefusesToStartWithoutTheGate:
+    """Every failure raises. A named gate that did not install must stop the process."""
+
+    def test_a_relative_path_is_refused(self):
+        with pytest.raises(InferenceGateBootstrapError):
+            bootstrap_from_env({GATE_ENVIRONMENT_VARIABLE: "gate.py"})
+
+    def test_a_missing_file_is_refused(self, tmp_path):
+        with pytest.raises(InferenceGateBootstrapError):
+            bootstrap_from_env({GATE_ENVIRONMENT_VARIABLE: str(tmp_path / "absent.py")})
+
+    def test_a_gate_without_install_is_refused(self, tmp_path):
+        path = write_gate(tmp_path, body="VALUE = 1\n")
+        with pytest.raises(InferenceGateBootstrapError):
+            bootstrap_from_env({GATE_ENVIRONMENT_VARIABLE: str(path)})
+        assert get_inference_gate() is None
+
+    def test_an_install_that_registers_nothing_is_refused(self, tmp_path):
+        path = write_gate(tmp_path, body="def install():\n    return None\n")
+        with pytest.raises(InferenceGateBootstrapError):
+            bootstrap_from_env({GATE_ENVIRONMENT_VARIABLE: str(path)})
+        assert get_inference_gate() is None
+
+    def test_an_import_error_is_not_swallowed(self, tmp_path):
+        path = write_gate(tmp_path, body="raise RuntimeError('broken deployment')\n")
+        with pytest.raises(RuntimeError):
+            bootstrap_from_env({GATE_ENVIRONMENT_VARIABLE: str(path)})
+        assert get_inference_gate() is None
+
+
+class TestBootstrapRefusesAGateOthersCanRewrite:
+    """A gate the gated principal can replace is not a gate."""
+
+    def test_a_group_writable_gate_is_refused(self, tmp_path):
+        path = write_gate(tmp_path, mode=0o620)
+        with pytest.raises(InferenceGateBootstrapError):
+            bootstrap_from_env({GATE_ENVIRONMENT_VARIABLE: str(path)})
+
+    def test_a_world_writable_gate_is_refused(self, tmp_path):
+        path = write_gate(tmp_path, mode=0o602)
+        with pytest.raises(InferenceGateBootstrapError):
+            bootstrap_from_env({GATE_ENVIRONMENT_VARIABLE: str(path)})
+
+    def test_a_gate_in_a_shared_directory_is_refused(self, tmp_path):
+        path = write_gate(tmp_path)
+        tmp_path.chmod(0o777)
+        with pytest.raises(InferenceGateBootstrapError):
+            bootstrap_from_env({GATE_ENVIRONMENT_VARIABLE: str(path)})
+
+
+class TestTheStartupChokepointIsWired:
+    """The call has to sit where nothing can run a turn before it."""
+
+    SOURCE = (
+        Path(__file__).resolve().parents[2] / "hermes_cli/main.py"
+    ).read_text(encoding="utf-8")
+
+    def test_agent_startup_bootstraps_the_gate_exactly_once(self):
+        assert self.SOURCE.count("bootstrap_from_env()") == 1
+
+    def test_it_runs_before_plugin_discovery(self):
+        body = self.SOURCE.split("def _prepare_agent_startup(", 1)[1]
+        assert body.index("bootstrap_from_env()") < body.index("discover_plugins()")
+
+    def test_it_is_not_wrapped_in_a_swallowing_try(self):
+        body = self.SOURCE.split("def _prepare_agent_startup(", 1)[1]
+        head = body[: body.index("bootstrap_from_env()")]
+        assert head.rsplit("try:", 1)[-1].count("bootstrap_from_env") == 0 or "try:" not in head

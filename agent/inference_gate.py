@@ -26,11 +26,28 @@ that an authorization record can be matched 1:1 against a provider invocation.
 
 from __future__ import annotations
 
+import importlib.util
 import logging
+import os
+import stat
 import threading
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
+
+
+#: Absolute path of a Python file exposing ``install()``. Unset → upstream behaviour.
+GATE_ENVIRONMENT_VARIABLE = "HERMES_INFERENCE_GATE"
+
+
+class InferenceGateBootstrapError(RuntimeError):
+    """Raised when a deployment asked for a gate and did not get one.
+
+    Never downgraded to a warning: a process that was told to authorize and
+    started without the authorizer is exactly the state the gate exists to
+    prevent, and it would look identical to a healthy process from outside.
+    """
 
 
 class InferenceDenied(RuntimeError):
@@ -96,3 +113,61 @@ def authorize_inference(agent: Any, api_kwargs: dict) -> None:
         raise InferenceDenied("inference gate failed") from exc
     if not allowed:
         raise InferenceDenied("inference gate denied the request")
+
+
+def _refuses_shared_write(path: Path) -> None:
+    """Refuse a gate file that someone other than its owner can rewrite.
+
+    The environment variable names code that this process will execute, so the
+    value is only as trustworthy as the file it points at. In the deployment this
+    was built for, both the unit file that sets the variable and the gate file are
+    root-owned and the sandboxed service user can write to neither. This check
+    makes that property enforced rather than assumed: a group- or world-writable
+    gate — or one sitting in a group- or world-writable directory — means the
+    principal being gated could replace the gate, which is not a gate.
+    """
+    for candidate in (path, path.parent):
+        mode = candidate.stat().st_mode
+        if mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise InferenceGateBootstrapError(
+                f"inference gate path is writable beyond its owner: {candidate}"
+            )
+
+
+def bootstrap_from_env(environ: Optional[dict] = None) -> Optional[str]:
+    """Install the gate named by ``HERMES_INFERENCE_GATE``; do nothing when unset.
+
+    Returns the path that was installed, or ``None`` when no gate was requested.
+    Every failure raises: a deployment that names a gate must not run without it.
+
+    The module is loaded from an absolute path rather than an importable name so
+    the gate does not have to live inside the pinned core checkout — the checkout
+    is verified against a signed commit, and a deployment file dropped into it
+    would break that verification for no benefit.
+    """
+    source = (os.environ if environ is None else environ).get(GATE_ENVIRONMENT_VARIABLE)
+    if not source:
+        return None
+    path = Path(source)
+    if not path.is_absolute():
+        raise InferenceGateBootstrapError(
+            f"{GATE_ENVIRONMENT_VARIABLE} must be an absolute path, got: {source}"
+        )
+    if not path.is_file():
+        raise InferenceGateBootstrapError(f"inference gate file not found: {path}")
+    _refuses_shared_write(path)
+    spec = importlib.util.spec_from_file_location("hermes_deployment_inference_gate", path)
+    if spec is None or spec.loader is None:
+        raise InferenceGateBootstrapError(f"inference gate file is not importable: {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    install = getattr(module, "install", None)
+    if not callable(install):
+        raise InferenceGateBootstrapError(f"inference gate exposes no install(): {path}")
+    install()
+    if get_inference_gate() is None:
+        raise InferenceGateBootstrapError(
+            f"inference gate install() registered nothing: {path}"
+        )
+    logger.info("inference gate bootstrapped from %s", path)
+    return str(path)

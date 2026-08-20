@@ -12843,6 +12843,15 @@ def _prepare_agent_startup(args) -> None:
     ):
         return
 
+    # Authorization gate, before plugin/MCP/hook discovery and therefore before
+    # anything in this process can build a turn. Deliberately not wrapped: a
+    # deployment that names a gate and starts without it is indistinguishable
+    # from a healthy one once it is running, which is the failure this seam
+    # exists to prevent. No gate named → returns immediately, upstream unchanged.
+    from agent.inference_gate import bootstrap_from_env
+
+    bootstrap_from_env()
+
     _accept_hooks = bool(getattr(args, "accept_hooks", False))
     try:
         from hermes_cli.plugins import discover_plugins
