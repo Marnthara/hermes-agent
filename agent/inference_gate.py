@@ -22,6 +22,20 @@ Two properties the caller can rely on:
 Authorization happens **once per request**. Entry points that delegate to another
 entry point must not re-authorize: one request must produce one authorization, so
 that an authorization record can be matched 1:1 against a provider invocation.
+
+The same seam has a second half. Authorizing before the first byte proves what was
+*allowed*; it cannot prove what the call *cost*. A deployment that authorizes on a
+measured account state has to re-measure once the call is over, or the measurement
+is a promise rather than evidence. ``settle_inference`` runs after the response or
+the error, in the same frame that authorized, so settlements pair 1:1 with
+authorizations by construction rather than by bookkeeping.
+
+Settlement never changes the outcome of the call: the bytes have already been sent
+and received, and raising there would turn a completed call into a failed one while
+leaving the spend real. A settlement that cannot be recorded is therefore logged and
+dropped **here** — and the deployment's ledger, which knows an authorization is
+outstanding, is what turns that silence into an unresolved record. Absence has to be
+visible on the side that keeps the evidence, not swallowed on the side that spends.
 """
 
 from __future__ import annotations
@@ -63,6 +77,12 @@ class InferenceDenied(RuntimeError):
 _gate: Optional[Callable[..., Any]] = None
 _gate_lock = threading.Lock()
 
+#: Registered settlement, or ``None``. Separate from the gate on purpose: a
+#: deployment may authorize without settling (nothing to measure), but one that
+#: settles without authorizing has nothing to pair the settlement with.
+_settlement: Optional[Callable[..., Any]] = None
+_settlement_lock = threading.Lock()
+
 
 def set_inference_gate(callback: Callable[..., Any]) -> None:
     """Install the process-wide gate. Passing ``None`` is rejected — use ``clear``.
@@ -90,6 +110,30 @@ def get_inference_gate() -> Optional[Callable[..., Any]]:
     return _gate
 
 
+def set_inference_settlement(callback: Callable[..., Any]) -> None:
+    """Install the process-wide settlement. Passing ``None`` is rejected."""
+    if callback is None:
+        raise ValueError("use clear_inference_settlement() to remove the settlement")
+    if not callable(callback):
+        raise TypeError("inference settlement must be callable")
+    global _settlement
+    with _settlement_lock:
+        _settlement = callback
+    logger.info(
+        "inference settlement registered: %s", getattr(callback, "__name__", callback)
+    )
+
+
+def clear_inference_settlement() -> None:
+    global _settlement
+    with _settlement_lock:
+        _settlement = None
+
+
+def get_inference_settlement() -> Optional[Callable[..., Any]]:
+    return _settlement
+
+
 def authorize_inference(agent: Any, api_kwargs: dict) -> None:
     """Authorize one inference request, or raise ``InferenceDenied``.
 
@@ -113,6 +157,30 @@ def authorize_inference(agent: Any, api_kwargs: dict) -> None:
         raise InferenceDenied("inference gate failed") from exc
     if not allowed:
         raise InferenceDenied("inference gate denied the request")
+
+
+def settle_inference(agent: Any, api_kwargs: dict, error: Optional[BaseException]) -> None:
+    """Close out one authorized request after its response or error.
+
+    A no-op when no settlement is registered. Called from the same frame that
+    called :func:`authorize_inference`, in a ``finally``, so every authorization
+    reaches exactly one settlement attempt — including the paths that raise.
+
+    ``error`` is the exception that ended the call, or ``None`` on success. It is
+    passed rather than inferred so the deployment can tell "the provider answered"
+    from "the provider failed" without guessing from side effects.
+
+    Deliberately swallows every exception. See the module docstring: the call is
+    already over, and the only honest failure mode is an authorization that never
+    got a settlement, which the deployment's own ledger reports as unresolved.
+    """
+    settlement = _settlement
+    if settlement is None:
+        return
+    try:
+        settlement(agent=agent, api_kwargs=api_kwargs, error=error)
+    except Exception as exc:
+        logger.error("inference settlement failed — leaving it unresolved: %s", exc)
 
 
 def _refuses_shared_write(path: Path) -> None:

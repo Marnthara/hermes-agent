@@ -31,7 +31,7 @@ from hermes_constants import PARTIAL_STREAM_STUB_ID, FINISH_REASON_LENGTH
 from agent.error_classifier import FailoverReason
 from agent.errors import EmptyStreamError
 from agent.gemini_native_adapter import is_native_gemini_base_url
-from agent.inference_gate import authorize_inference
+from agent.inference_gate import authorize_inference, settle_inference
 from agent.model_metadata import is_local_endpoint
 from agent.message_sanitization import (
     _sanitize_surrogates,
@@ -389,6 +389,31 @@ def direct_api_call(agent, api_kwargs: dict):
 
 
 def interruptible_api_call(agent, api_kwargs: dict):
+    """Authorize, run the request, settle — the whole life of one inference.
+
+    The gate runs before any client is built or socket opened, so a deny means no
+    input byte reached the provider. This is the ONE place every non-streaming path
+    passes through (``direct_api_call`` is reached from here, and the streaming entry
+    delegates here for codex_responses and direct contexts), which is what lets one
+    request produce exactly one authorization.
+
+    Settlement runs in a ``finally`` **in this same frame**, so the pairing between
+    the two is structural: there is no path that authorizes here and returns without
+    passing through the settlement. A denied request never reaches it — nothing was
+    invoked, so there is nothing to settle.
+    """
+    authorize_inference(agent, api_kwargs)
+    error: Exception | None = None
+    try:
+        return _authorized_api_call(agent, api_kwargs)
+    except BaseException as exc:  # noqa: BLE001 - recorded, then re-raised untouched
+        error = exc if isinstance(exc, Exception) else None
+        raise
+    finally:
+        settle_inference(agent=agent, api_kwargs=api_kwargs, error=error)
+
+
+def _authorized_api_call(agent, api_kwargs: dict):
     """
     Run the API call in a background thread so the main conversation loop
     can detect interrupts without waiting for the full HTTP round-trip.
@@ -402,13 +427,6 @@ def interruptible_api_call(agent, api_kwargs: dict):
     the main retry loop can try again with backoff / credential rotation /
     provider fallback.
     """
-    # Authorization gate — runs before any client is built or socket opened, so a
-    # deny means no input byte reached the provider. This is the ONE place every
-    # non-streaming path passes through (direct_api_call is reached from here, and
-    # the streaming entry delegates here for codex_responses and direct contexts),
-    # which is what lets one request produce exactly one authorization.
-    authorize_inference(agent, api_kwargs)
-
     # Cron and other non-interactive, nested-pool contexts must not spawn the
     # interrupt worker — it wedges before the socket opens on the 2nd+ call
     # (#62151). Run inline instead. See should_use_direct_api_call.
@@ -2097,8 +2115,23 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
     # two delegating branches above on purpose: those re-enter through
     # _interruptible_api_call, which gates them there. Gating before them would
     # authorize the same request twice, and a request that authorizes twice cannot
-    # be matched 1:1 against a provider invocation.
+    # be matched 1:1 against a provider invocation. Settlement sits in the same
+    # frame for the same reason — the delegating branches settle where they gate.
     authorize_inference(agent, api_kwargs)
+    _stream_error: Exception | None = None
+    try:
+        return _authorized_streaming_api_call(
+            agent, api_kwargs, on_first_delta=on_first_delta
+        )
+    except BaseException as exc:  # noqa: BLE001 - recorded, then re-raised untouched
+        _stream_error = exc if isinstance(exc, Exception) else None
+        raise
+    finally:
+        settle_inference(agent=agent, api_kwargs=api_kwargs, error=_stream_error)
+
+
+def _authorized_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=None):
+    """Everything the streaming entry does once the request is authorized."""
 
     # Bedrock Converse uses boto3's converse_stream() with real-time delta
     # callbacks — same UX as Anthropic and chat_completions streaming.

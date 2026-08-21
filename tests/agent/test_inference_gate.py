@@ -284,3 +284,189 @@ class TestTheStartupChokepointIsWired:
         body = self.SOURCE.split("def _prepare_agent_startup(", 1)[1]
         head = body[: body.index("bootstrap_from_env()")]
         assert head.rsplit("try:", 1)[-1].count("bootstrap_from_env") == 0 or "try:" not in head
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Settlement: the second half of the same seam.
+#
+# Authorizing before the first byte proves what was *allowed*. It cannot prove
+# what the call *cost*. A deployment that authorizes on a measured account state
+# has to re-measure once the call is over — otherwise the measurement is a promise,
+# not evidence. These tests pin the properties that make that pairing structural
+# rather than a matter of remembering to call something.
+# ─────────────────────────────────────────────────────────────────────────────
+
+from agent.inference_gate import (  # noqa: E402
+    clear_inference_settlement,
+    get_inference_settlement,
+    set_inference_settlement,
+    settle_inference,
+)
+
+
+@pytest.fixture(autouse=True)
+def _no_settlement_leaks():
+    clear_inference_settlement()
+    yield
+    clear_inference_settlement()
+
+
+class Recorder:
+    def __init__(self, explode=False):
+        self.calls = []
+        self.explode = explode
+
+    def __call__(self, *, agent, api_kwargs, error):
+        self.calls.append({"agent": agent, "api_kwargs": api_kwargs, "error": error})
+        if self.explode:
+            raise RuntimeError("settlement backend is down")
+
+
+class TestSettlementDefaultIsTransparent:
+    def test_no_settlement_means_no_interference(self):
+        assert get_inference_settlement() is None
+        settle_inference(agent_stub(), {"model": "m"}, None)
+
+    def test_clearing_restores_upstream_behaviour(self):
+        set_inference_settlement(Recorder())
+        clear_inference_settlement()
+        assert get_inference_settlement() is None
+
+
+class TestSettlementRegistration:
+    def test_none_is_rejected(self):
+        with pytest.raises(ValueError):
+            set_inference_settlement(None)
+
+    def test_a_non_callable_is_rejected(self):
+        with pytest.raises(TypeError):
+            set_inference_settlement("not callable")
+
+    def test_registering_twice_replaces(self):
+        first, second = Recorder(), Recorder()
+        set_inference_settlement(first)
+        set_inference_settlement(second)
+        assert get_inference_settlement() is second
+
+
+class TestSettlementNeverChangesTheOutcome:
+    """The bytes are already spent — raising here would invent a failure."""
+
+    def test_a_settlement_that_breaks_is_swallowed(self):
+        broken = Recorder(explode=True)
+        set_inference_settlement(broken)
+        settle_inference(agent_stub(), {"model": "m"}, None)
+        assert len(broken.calls) == 1
+
+    def test_the_error_is_handed_over_not_inferred(self):
+        recorder = Recorder()
+        set_inference_settlement(recorder)
+        failure = TimeoutError("provider timed out")
+        settle_inference(agent_stub(), {"model": "m"}, failure)
+        assert recorder.calls[0]["error"] is failure
+
+
+class TestEveryAuthorizationReachesExactlyOneSettlement:
+    """Exercise the real control flow of both entry points, not just their source."""
+
+    def run_entry(self, monkeypatch, *, streaming, outcome):
+        from agent import chat_completion_helpers as helpers
+
+        seen = []
+
+        def body(agent, api_kwargs, **kwargs):
+            seen.append("provider")
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        target = (
+            "_authorized_streaming_api_call" if streaming else "_authorized_api_call"
+        )
+        monkeypatch.setattr(helpers, target, body)
+        if streaming:
+            # The streaming entry checks two upstream conditions before it gates;
+            # neither is what these tests are about, so make both say "carry on".
+            monkeypatch.setattr(helpers, "should_use_direct_api_call", lambda _: False)
+        entry = (
+            helpers.interruptible_streaming_api_call
+            if streaming
+            else helpers.interruptible_api_call
+        )
+        return entry, seen
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    def test_a_successful_call_settles_once(self, monkeypatch, streaming):
+        recorder = Recorder()
+        set_inference_settlement(recorder)
+        set_inference_gate(lambda **_: True)
+        entry, seen = self.run_entry(monkeypatch, streaming=streaming, outcome="ok")
+        assert entry(agent_stub(api_mode="anthropic_messages", _interrupt_requested=False), {"model": "m"}) == "ok"
+        assert seen == ["provider"]
+        assert len(recorder.calls) == 1
+        assert recorder.calls[0]["error"] is None
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    def test_a_failed_call_still_settles_once(self, monkeypatch, streaming):
+        recorder = Recorder()
+        set_inference_settlement(recorder)
+        set_inference_gate(lambda **_: True)
+        boom = RuntimeError("provider exploded")
+        entry, _ = self.run_entry(monkeypatch, streaming=streaming, outcome=boom)
+        with pytest.raises(RuntimeError):
+            entry(agent_stub(api_mode="anthropic_messages", _interrupt_requested=False), {"model": "m"})
+        assert len(recorder.calls) == 1
+        assert recorder.calls[0]["error"] is boom
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    def test_a_denied_call_never_settles(self, monkeypatch, streaming):
+        """Nothing was invoked, so there is nothing to settle — and a settlement
+        record for a request that never ran would break the 1:1 join outright."""
+        recorder = Recorder()
+        set_inference_settlement(recorder)
+        set_inference_gate(lambda **_: False)
+        entry, seen = self.run_entry(monkeypatch, streaming=streaming, outcome="ok")
+        with pytest.raises(InferenceDenied):
+            entry(agent_stub(api_mode="anthropic_messages", _interrupt_requested=False), {"model": "m"})
+        assert seen == []
+        assert recorder.calls == []
+
+    def test_a_broken_settlement_does_not_fail_a_good_call(self, monkeypatch):
+        set_inference_settlement(Recorder(explode=True))
+        set_inference_gate(lambda **_: True)
+        entry, _ = self.run_entry(monkeypatch, streaming=False, outcome="ok")
+        assert entry(agent_stub(), {"model": "m"}) == "ok"
+
+
+class TestEveryProviderPathSettles:
+    """Totality, the same way the gate is checked: read the data path, count seams."""
+
+    SOURCE = (
+        Path(__file__).resolve().parents[2] / "agent/chat_completion_helpers.py"
+    ).read_text(encoding="utf-8")
+
+    def test_both_entry_points_settle(self):
+        assert self.SOURCE.count("settle_inference(agent=agent, api_kwargs=api_kwargs") == 2
+
+    def test_each_settlement_shares_a_frame_with_its_gate(self):
+        """A settlement in another function could run without its authorization."""
+        for entry in ("interruptible_api_call(", "interruptible_streaming_api_call("):
+            body = self.SOURCE.split(f"def {entry}", 1)[1]
+            body = body[: body.index("\ndef ", 1)]
+            assert "authorize_inference(agent, api_kwargs)" in body
+            assert "settle_inference(agent=agent, api_kwargs=api_kwargs" in body
+
+    def test_each_settlement_is_in_a_finally(self):
+        """Only ``finally`` covers the paths that raise — and those spent bytes too."""
+        for entry in ("interruptible_api_call(", "interruptible_streaming_api_call("):
+            body = self.SOURCE.split(f"def {entry}", 1)[1]
+            body = body[: body.index("\ndef ", 1)]
+            finally_at = body.index("finally:")
+            settle_at = body.index("settle_inference(agent=agent")
+            assert finally_at < settle_at
+
+    def test_settlement_comes_after_authorization_in_both(self):
+        for entry in ("interruptible_api_call(", "interruptible_streaming_api_call("):
+            body = self.SOURCE.split(f"def {entry}", 1)[1]
+            body = body[: body.index("\ndef ", 1)]
+            assert body.index("authorize_inference(") < body.index("settle_inference(")
