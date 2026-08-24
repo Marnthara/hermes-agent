@@ -348,6 +348,12 @@ _VALID_API_MODES = {
     "codex_app_server",
 }
 
+# ``codex app-server`` authenticates inside the Codex CLI subprocess using
+# CODEX_HOME.  This non-secret value only satisfies existing AIAgent and
+# delegation plumbing that requires a non-empty ``api_key``; app-server turns
+# bypass the HTTP client entirely.
+_CODEX_APP_SERVER_AUTH_SENTINEL = "codex-app-server"
+
 
 def _parse_api_mode(raw: Any) -> Optional[str]:
     """Validate an api_mode value from config. Returns None if invalid."""
@@ -393,6 +399,35 @@ def _maybe_apply_codex_app_server_runtime(
     if runtime == "codex_app_server":
         return "codex_app_server"
     return api_mode
+
+
+def _resolve_codex_app_server_runtime(
+    *,
+    provider: str,
+    requested_provider: str,
+    model_cfg: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Return the CLI-owned runtime without resolving Hermes OAuth state.
+
+    The official app-server owns its authentication and refresh lifecycle.
+    Requiring a second token in ``~/.hermes/auth.json`` here both duplicates
+    secrets and prevents an already-authenticated Codex CLI from starting.
+    """
+    api_mode = _maybe_apply_codex_app_server_runtime(
+        provider=provider,
+        api_mode="codex_responses",
+        model_cfg=model_cfg,
+    )
+    if api_mode != "codex_app_server":
+        return None
+    return {
+        "provider": provider,
+        "api_mode": api_mode,
+        "base_url": DEFAULT_CODEX_BASE_URL,
+        "api_key": _CODEX_APP_SERVER_AUTH_SENTINEL,
+        "source": "codex-cli-app-server",
+        "requested_provider": requested_provider,
+    }
 
 
 def _resolve_runtime_from_pool_entry(
@@ -1661,6 +1696,13 @@ def resolve_runtime_provider(
         explicit_base_url=explicit_base_url,
     )
     model_cfg = _get_model_config()
+    codex_app_server_runtime = _resolve_codex_app_server_runtime(
+        provider=provider,
+        requested_provider=requested_provider,
+        model_cfg=model_cfg,
+    )
+    if codex_app_server_runtime:
+        return codex_app_server_runtime
     explicit_runtime = _resolve_explicit_runtime(
         provider=provider,
         requested_provider=requested_provider,

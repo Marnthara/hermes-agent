@@ -301,6 +301,83 @@ def test_resolve_runtime_provider_codex(monkeypatch):
     assert resolved["requested_provider"] == "openai-codex"
 
 
+def test_codex_app_server_uses_cli_auth_without_hermes_oauth(
+    monkeypatch, tmp_path
+):
+    """The real config → resolver → delegation path must use Codex CLI auth."""
+    (tmp_path / "hermes_test" / "config.yaml").write_text(
+        "model:\n  openai_runtime: codex_app_server\n",
+        encoding="utf-8",
+    )
+
+    def unexpected_oauth(*_args, **_kwargs):
+        raise AssertionError("Hermes OAuth must not run for codex app-server")
+
+    def unexpected_pool(*_args, **_kwargs):
+        raise AssertionError("credential pool must not run for codex app-server")
+
+    monkeypatch.setattr(rp, "resolve_codex_runtime_credentials", unexpected_oauth)
+    monkeypatch.setattr(rp, "load_pool", unexpected_pool)
+
+    resolved = rp.resolve_runtime_provider(
+        requested="openai-codex",
+        explicit_api_key="unused-direct-token",
+        target_model="gpt-5.6-terra",
+    )
+
+    assert resolved == {
+        "provider": "openai-codex",
+        "api_mode": "codex_app_server",
+        "base_url": rp.DEFAULT_CODEX_BASE_URL,
+        "api_key": rp._CODEX_APP_SERVER_AUTH_SENTINEL,
+        "source": "codex-cli-app-server",
+        "requested_provider": "openai-codex",
+    }
+
+    from tools.delegate_tool import _resolve_delegation_credentials
+
+    delegated = _resolve_delegation_credentials(
+        {"provider": "openai-codex", "model": "gpt-5.6-terra"},
+        SimpleNamespace(api_key="anthropic-parent-token"),
+    )
+    assert delegated["provider"] == "openai-codex"
+    assert delegated["api_mode"] == "codex_app_server"
+    assert delegated["api_key"] == rp._CODEX_APP_SERVER_AUTH_SENTINEL
+    assert delegated["model"] == "gpt-5.6-terra"
+
+
+def test_codex_default_runtime_still_requires_hermes_oauth(monkeypatch, tmp_path):
+    """Unset/auto keeps the native Responses API credential contract."""
+    (tmp_path / "hermes_test" / "config.yaml").write_text(
+        "model:\n  openai_runtime: auto\n",
+        encoding="utf-8",
+    )
+    called = []
+
+    monkeypatch.setattr(
+        rp,
+        "load_pool",
+        lambda _provider: SimpleNamespace(has_credentials=lambda: False),
+    )
+
+    def resolve_oauth():
+        called.append(True)
+        return {
+            "base_url": rp.DEFAULT_CODEX_BASE_URL,
+            "api_key": "codex-oauth-token",
+            "source": "hermes-auth-store",
+            "last_refresh": None,
+        }
+
+    monkeypatch.setattr(rp, "resolve_codex_runtime_credentials", resolve_oauth)
+
+    resolved = rp.resolve_runtime_provider(requested="openai-codex")
+
+    assert called == [True]
+    assert resolved["api_mode"] == "codex_responses"
+    assert resolved["api_key"] == "codex-oauth-token"
+
+
 def test_resolve_runtime_provider_qwen_oauth(monkeypatch):
     monkeypatch.setattr(rp, "resolve_provider", lambda *a, **k: "qwen-oauth")
     monkeypatch.setattr(
