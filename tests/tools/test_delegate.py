@@ -34,6 +34,7 @@ from tools.delegate_tool import (
     _strip_blocked_tools,
     _resolve_child_credential_pool,
     _resolve_delegation_credentials,
+    _resolve_delegation_model,
     _inherit_parent_base_url,
 )
 
@@ -71,6 +72,7 @@ class TestDelegateRequirements(unittest.TestCase):
         self.assertIn("goal", props)
         self.assertIn("tasks", props)
         self.assertIn("context", props)
+        self.assertIn("model", props)
         # toolsets is intentionally NOT exposed to the model — subagents always
         # inherit the parent's toolsets. Letting the model name toolsets was a
         # capability-selection surface the model should not control.
@@ -87,6 +89,29 @@ class TestDelegateRequirements(unittest.TestCase):
         self.assertNotIn("acp_command", props["tasks"]["items"]["properties"])
         self.assertNotIn("acp_args", props["tasks"]["items"]["properties"])
         self.assertNotIn("maxItems", props["tasks"])  # removed — limit is now runtime-configurable
+
+    def test_model_selection_is_allowlisted_and_defaults_safely(self):
+        cfg = {
+            "model": "model-strong",
+            "allowed_models": ["model-strong", "model-fast"],
+        }
+        self.assertEqual(_resolve_delegation_model(cfg, None), "model-strong")
+        self.assertEqual(_resolve_delegation_model(cfg, "auto"), "model-strong")
+        self.assertEqual(_resolve_delegation_model(cfg, "model-fast"), "model-fast")
+        with self.assertRaisesRegex(ValueError, "not allowed"):
+            _resolve_delegation_model(cfg, "model-untrusted")
+
+    def test_model_selection_rejects_invalid_operator_config(self):
+        with self.assertRaisesRegex(ValueError, "must be a list"):
+            _resolve_delegation_model(
+                {"model": "model-strong", "allowed_models": "model-fast"},
+                "model-fast",
+            )
+        with self.assertRaisesRegex(ValueError, "must also appear"):
+            _resolve_delegation_model(
+                {"model": "model-strong", "allowed_models": ["model-fast"]},
+                "model-fast",
+            )
 
     def test_schema_description_advertises_runtime_limits(self):
         """The model must see the user's actual concurrency / spawn-depth caps,
@@ -2327,6 +2352,22 @@ class TestDispatchDelegateTask(unittest.TestCase):
         self.assertEqual(captured["goal"], "test")
         self.assertNotIn("acp_command", captured["tasks"][0])
         self.assertNotIn("acp_args", captured["tasks"][0])
+
+    def test_model_is_forwarded(self):
+        import run_agent
+
+        captured = {}
+
+        with patch(
+            "tools.delegate_tool.delegate_task",
+            lambda **kwargs: captured.update(kwargs) or "{}",
+        ):
+            run_agent.AIAgent._dispatch_delegate_task(
+                _make_mock_parent(depth=0),
+                {"goal": "test", "model": "model-fast"},
+            )
+
+        self.assertEqual(captured["model"], "model-fast")
 
 class TestDelegateEventEnum(unittest.TestCase):
     """Tests for DelegateEvent enum and back-compat aliases."""

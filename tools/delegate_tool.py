@@ -2383,6 +2383,7 @@ def delegate_task(
     goal: Optional[str] = None,
     context: Optional[str] = None,
     tasks: Optional[List[Dict[str, Any]]] = None,
+    model: Optional[str] = None,
     max_iterations: Optional[int] = None,
     role: Optional[str] = None,
     background: Optional[bool] = None,
@@ -2459,13 +2460,18 @@ def delegate_task(
         )
     effective_max_iter = default_max_iter
 
-    # Resolve delegation credentials (provider:model pair).
+    # Resolve delegation credentials (provider:model pair). The caller may
+    # select only an operator-allowed model; provider and credentials remain
+    # config-authoritative.
     # When delegation.provider is configured, this resolves the full credential
     # bundle (base_url, api_key, api_mode) via the same runtime provider system
     # used by CLI/gateway startup.  When unconfigured, returns None values so
     # children inherit from the parent.
     try:
-        creds = _resolve_delegation_credentials(cfg, parent_agent)
+        selected_model = _resolve_delegation_model(cfg, model)
+        creds = _resolve_delegation_credentials(
+            {**cfg, "model": selected_model}, parent_agent
+        )
     except ValueError as exc:
         return tool_error(str(exc))
 
@@ -2797,6 +2803,7 @@ def delegate_task(
 
         return {
             "results": results,
+            "model": creds["model"],
             "total_duration_seconds": total_duration,
         }
 
@@ -2938,6 +2945,7 @@ def delegate_task(
             payload = {
                 "status": "dispatched",
                 "mode": "background",
+                "model": creds["model"],
                 "count": n,
                 "delegation_id": dispatch["delegation_id"],
                 "goals": _goals,
@@ -3051,6 +3059,41 @@ def _resolve_child_credential_pool(
             exc,
         )
     return None
+
+
+def _resolve_delegation_model(
+    cfg: dict, requested_model: Optional[str]
+) -> Optional[str]:
+    """Resolve a per-call model against the operator-controlled allowlist."""
+    default_model = str(cfg.get("model") or "").strip() or None
+    raw_allowed = cfg.get("allowed_models", [])
+    if not isinstance(raw_allowed, list):
+        raise ValueError("delegation.allowed_models must be a list of model IDs.")
+    allowed = []
+    for value in raw_allowed:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(
+                "delegation.allowed_models must contain only non-empty model IDs."
+            )
+        normalized = value.strip()
+        if normalized not in allowed:
+            allowed.append(normalized)
+
+    if default_model and allowed and default_model not in allowed:
+        raise ValueError(
+            "delegation.model must also appear in delegation.allowed_models."
+        )
+
+    requested = str(requested_model or "").strip()
+    if requested.lower() in {"", "auto", "default"}:
+        return default_model
+    if requested not in allowed:
+        choices = ", ".join(allowed) if allowed else "none"
+        raise ValueError(
+            f"Delegation model '{requested}' is not allowed. "
+            f"Allowed models: {choices}. Omit model to use delegation.model."
+        )
+    return requested
 
 
 def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
@@ -3322,7 +3365,9 @@ def _build_top_level_description() -> str:
         f"Orchestrators are bounded by max_spawn_depth={max_depth} for this "
         f"user and can be disabled globally via "
         "delegation.orchestrator_enabled=false.\n"
-        "- Subagent model is NOT selectable per call: children inherit the parent model (plus its fallback chain) unless you pin all subagents to a model via delegation.provider / delegation.model in config.yaml.\n"
+        "- Subagent model is selectable per call only from the operator's "
+        "delegation.allowed_models list. Omit model (or use 'auto') for "
+        "delegation.model. Provider is never selectable per call.\n"
         "- Each subagent gets its own terminal session (separate working directory and state).\n"
         "- Results are always returned as an array, one entry per task."
     )
@@ -3379,6 +3424,28 @@ def _build_role_param_description() -> str:
     )
 
 
+def _build_model_param_description() -> str:
+    """Describe the current operator-controlled per-call model choices."""
+    cfg = _load_config()
+    default_model = str(cfg.get("model") or "").strip() or "parent model"
+    raw_allowed = cfg.get("allowed_models", [])
+    allowed = (
+        [str(value).strip() for value in raw_allowed if str(value).strip()]
+        if isinstance(raw_allowed, list)
+        else []
+    )
+    if allowed:
+        return (
+            "Optional subagent model override. Use exactly one operator-allowed "
+            f"value: {', '.join(allowed)}. Omit it (or use 'auto') for the "
+            f"configured default: {default_model}. Provider cannot be changed."
+        )
+    return (
+        "Optional subagent model override. This install has no per-call "
+        f"alternatives; omit it to use {default_model}."
+    )
+
+
 def _build_dynamic_schema_overrides() -> dict:
     """Return per-call schema overrides reflecting current config.
 
@@ -3395,6 +3462,7 @@ def _build_dynamic_schema_overrides() -> dict:
     }
     overrides_params["properties"]["tasks"]["description"] = _build_tasks_param_description()
     overrides_params["properties"]["role"]["description"] = _build_role_param_description()
+    overrides_params["properties"]["model"]["description"] = _build_model_param_description()
 
     return {
         "description": _build_top_level_description(),
@@ -3435,6 +3503,10 @@ DELEGATE_TASK_SCHEMA = {
                     "error messages, project structure, constraints. The more "
                     "specific you are, the better the subagent performs."
                 ),
+            },
+            "model": {
+                "type": "string",
+                "description": "(rebuilt at get_definitions() time)",
             },
             "tasks": {
                 "type": "array",
@@ -3533,6 +3605,7 @@ registry.register(
         goal=args.get("goal"),
         context=args.get("context"),
         tasks=_strip_model_hidden_task_fields(args.get("tasks")),
+        model=args.get("model"),
         max_iterations=args.get("max_iterations"),
         role=args.get("role"),
         background=_model_background_value(args, kw.get("parent_agent")),
