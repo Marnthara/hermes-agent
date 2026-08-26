@@ -90,3 +90,70 @@ def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
             chain.append(entry)
 
     return chain
+
+
+def _canonical_provider(value: Any) -> str:
+    provider = str(value or "").strip().lower()
+    if not provider:
+        return ""
+    try:
+        from hermes_cli.auth import resolve_provider
+
+        return resolve_provider(provider)
+    except Exception:
+        # Unknown/custom providers still need stable identity without making
+        # fallback assembly depend on credentials or provider registration.
+        return provider
+
+
+def _configured_primary(config: dict[str, Any]) -> dict[str, Any] | None:
+    raw = config.get("model")
+    if not isinstance(raw, dict):
+        return None
+    provider = str(raw.get("provider") or "").strip()
+    model = str(raw.get("model") or raw.get("default") or "").strip()
+    if not provider or not model:
+        return None
+
+    entry: dict[str, Any] = {"provider": provider, "model": model}
+    for key in (
+        "base_url",
+        "api_mode",
+        "api_key",
+        "key_env",
+        "api_key_env",
+    ):
+        value = raw.get(key)
+        if value is not None and value != "":
+            entry[key] = value
+    return _iter_fallback_entries(entry)[0]
+
+
+def get_fallback_chain_for_provider(
+    config: dict[str, Any] | None,
+    active_provider: str,
+) -> list[dict[str, Any]]:
+    """Return a fallback chain rebased around a session-selected provider.
+
+    The configured primary normally owns the declared fallback chain.  When a
+    session temporarily selects another provider, prepend that configured
+    primary and remove routes that resolve to the active provider.  Alias
+    normalization prevents routes such as ``kimi-for-coding`` and
+    ``kimi-coding`` from retrying the same service as a false fallback.
+    """
+
+    config = config or {}
+    chain = get_fallback_chain(config)
+    primary = _configured_primary(config)
+    active_id = _canonical_provider(active_provider)
+    primary_id = _canonical_provider(primary.get("provider")) if primary else ""
+
+    if not active_id or not primary or active_id == primary_id:
+        return [dict(entry) for entry in chain]
+
+    rebased = [primary, *chain]
+    return [
+        dict(entry)
+        for entry in rebased
+        if _canonical_provider(entry.get("provider")) != active_id
+    ]

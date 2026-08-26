@@ -1,6 +1,9 @@
 """Tests for hermes_cli/fallback_config.py — fallback entry API-key resolution."""
 
-from hermes_cli.fallback_config import resolve_entry_api_key
+from hermes_cli.fallback_config import (
+    get_fallback_chain_for_provider,
+    resolve_entry_api_key,
+)
 
 
 class TestResolveEntryApiKey:
@@ -38,3 +41,44 @@ class TestResolveEntryApiKey:
         monkeypatch.setenv("FB_KEY", "env-key")
         entry = {"api_key": "   ", "key_env": "FB_KEY"}
         assert resolve_entry_api_key(entry) == "env-key"
+
+
+class TestFallbackChainForProvider:
+    def test_global_primary_keeps_declared_fallback_order(self):
+        config = {
+            "model": {"provider": "openai-codex", "default": "primary-model"},
+            "fallback_providers": [
+                {"provider": "kimi-coding", "model": "fallback-model"},
+            ],
+        }
+
+        assert get_fallback_chain_for_provider(config, "openai-codex") == [
+            {"provider": "kimi-coding", "model": "fallback-model"},
+        ]
+
+    def test_session_override_rebases_around_configured_primary(self):
+        config = {
+            "model": {"provider": "openai-codex", "default": "primary-model"},
+            "fallback_providers": [
+                {"provider": "kimi-coding", "model": "fallback-model"},
+            ],
+        }
+
+        assert get_fallback_chain_for_provider(config, "kimi-for-coding") == [
+            {"provider": "openai-codex", "model": "primary-model"},
+        ]
+
+    def test_external_session_provider_gets_the_complete_configured_chain(self):
+        config = {
+            "model": {"provider": "anthropic", "default": "primary-model"},
+            "fallback_providers": [
+                {"provider": "openai-codex", "model": "second-model"},
+                {"provider": "kimi-coding", "model": "third-model"},
+            ],
+        }
+
+        assert get_fallback_chain_for_provider(config, "gemini") == [
+            {"provider": "anthropic", "model": "primary-model"},
+            {"provider": "openai-codex", "model": "second-model"},
+            {"provider": "kimi-coding", "model": "third-model"},
+        ]

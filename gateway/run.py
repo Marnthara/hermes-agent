@@ -57,7 +57,10 @@ from agent.async_utils import safe_schedule_threadsafe
 from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
 from agent.i18n import t
 from hermes_cli.config import cfg_get
-from hermes_cli.fallback_config import get_fallback_chain
+from hermes_cli.fallback_config import (
+    get_fallback_chain,
+    get_fallback_chain_for_provider,
+)
 
 # --- Agent cache tuning ---------------------------------------------------
 # Bounds the per-session AIAgent cache to prevent unbounded growth in
@@ -5231,8 +5234,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             pass
         return None
 
-    def _refresh_fallback_model(self) -> list | None:
-        """Re-read fallback_providers from disk for the next agent create/reuse.
+    def _refresh_fallback_model(self, active_provider: str = "") -> list | None:
+        """Re-read and, when needed, rebase fallback routes for one provider.
 
         Cron already does this per job via ``get_fallback_chain``; the gateway
         previously froze ``self._fallback_model`` at process start, so a chain
@@ -5261,6 +5264,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             )
             return self._fallback_model
         self._fallback_model = get_fallback_chain(cfg) or None
+        if active_provider:
+            return get_fallback_chain_for_provider(cfg, active_provider) or None
         return self._fallback_model
 
     @staticmethod
@@ -13985,7 +13990,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     thread_id=source.thread_id,
                     session_db=getattr(self._session_db, "_db", self._session_db),
                     # Reload from disk — do not reuse the startup snapshot (#60955).
-                    fallback_model=self._refresh_fallback_model(),
+                    fallback_model=self._refresh_fallback_model(
+                        turn_route["runtime"].get("provider", "")
+                    ),
                 )
                 try:
                     return agent.run_conversation(
@@ -19104,8 +19111,13 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # must reach the next turn (#60955).  Per-session turn
             # serialization (_running_agents) keeps this safe post-lock.
             if reused_cached_agent and agent is not None:
+                primary_runtime = getattr(agent, "_primary_runtime", {}) or {}
+                primary_provider = (
+                    primary_runtime.get("provider")
+                    or getattr(agent, "provider", "")
+                )
                 self._apply_fallback_chain_to_agent(
-                    agent, self._refresh_fallback_model(),
+                    agent, self._refresh_fallback_model(primary_provider),
                 )
 
             # Lock released — now schedule cleanup of any cross-process-evicted
@@ -19161,7 +19173,9 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     gateway_session_key=session_key,
                     session_db=getattr(self._session_db, "_db", self._session_db),
                     # Reload from disk — do not reuse the startup snapshot (#60955).
-                    fallback_model=self._refresh_fallback_model(),
+                    fallback_model=self._refresh_fallback_model(
+                        turn_route["runtime"].get("provider", "")
+                    ),
                 )
                 if _cache_lock and _cache is not None:
                     with _cache_lock:

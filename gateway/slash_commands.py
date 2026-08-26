@@ -600,6 +600,25 @@ class GatewaySlashCommandsMixin:
                 except Exception:
                     status_agent = None
 
+        # A session-only /model switch persists a coherent model/provider
+        # pair outside SessionDB billing metadata.  Read that route directly
+        # when no live/cached agent exists; never combine its new model with a
+        # stale provider from the previous completed turn.
+        session_override: dict[str, Any] = {}
+        if status_agent is None:
+            session_override = (
+                (getattr(self, "_session_model_overrides", {}) or {}).get(session_key)
+                or {}
+            )
+            if not session_override:
+                try:
+                    session_override = (
+                        await self.async_session_store.get_model_override(session_key)
+                        or {}
+                    )
+                except Exception:
+                    session_override = {}
+
         model_name = ""
         provider_name = ""
         base_url = ""
@@ -613,6 +632,14 @@ class GatewaySlashCommandsMixin:
             if ctx is not None:
                 context_used = _int_value(getattr(ctx, "last_prompt_tokens", 0))
                 context_total = _int_value(getattr(ctx, "context_length", 0))
+
+        if status_agent is None and session_override:
+            override_model = _clean_str(session_override.get("model"))
+            override_provider = _clean_str(session_override.get("provider"))
+            if override_model and override_provider:
+                model_name = override_model
+                provider_name = override_provider
+                base_url = _clean_str(session_override.get("base_url"))
 
         model_name = model_name or _clean_str(session_row.get("model"))
         provider_name = provider_name or _clean_str(session_row.get("billing_provider"))

@@ -50,7 +50,9 @@ def _make_runner(session_entry: SessionEntry, *, platform: Platform = Platform.T
     runner.session_store.append_to_transcript = MagicMock()
     runner.session_store.rewrite_transcript = MagicMock()
     runner.session_store.update_session = MagicMock()
+    runner.session_store.get_model_override.return_value = None
     runner._running_agents = {}
+    runner._session_model_overrides = {}
     runner._session_run_generation = {}
     runner._pending_messages = {}
     runner._pending_approvals = {}
@@ -246,6 +248,90 @@ async def test_status_command_includes_persisted_model_and_context_when_agent_no
     assert "**Model:** `openai/gpt-persisted` (openai-codex)" in result
     assert "**Context:** 24,000 / 272,000 (9%)" in result
     assert "**Cumulative API tokens (re-sent each call):** 2,500" in result
+
+
+@pytest.mark.asyncio
+async def test_status_command_keeps_session_override_model_and_provider_together():
+    """A fresh /model switch must not pair its model with stale billing metadata."""
+    session_entry = SessionEntry(
+        session_key=build_session_key(_make_source()),
+        session_id="sess-1",
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+        platform=Platform.TELEGRAM,
+        chat_type="dm",
+        total_tokens=0,
+    )
+    runner = _make_runner(session_entry)
+    runner._session_db._db.get_session.return_value = {
+        "model": "kimi-k2.6",
+        "billing_provider": "openai-codex",
+    }
+    runner._session_model_overrides[session_entry.session_key] = {
+        "model": "kimi-k2.6",
+        "provider": "kimi-for-coding",
+        "base_url": "https://example.invalid/v1",
+    }
+
+    result = await runner._handle_message(_make_event("/status"))
+
+    assert "**Model:** `kimi-k2.6` (kimi-for-coding)" in result
+    assert "`kimi-k2.6` (openai-codex)" not in result
+
+
+@pytest.mark.asyncio
+async def test_status_command_reads_persisted_override_without_billing_calls():
+    """After restart, the non-secret stored override remains the route authority."""
+    session_entry = SessionEntry(
+        session_key=build_session_key(_make_source()),
+        session_id="sess-1",
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+        platform=Platform.TELEGRAM,
+        chat_type="dm",
+        total_tokens=0,
+    )
+    runner = _make_runner(session_entry)
+    runner._session_db._db.get_session.return_value = {
+        "model": "old-model",
+        "billing_provider": "old-provider",
+    }
+    runner.session_store.get_model_override.return_value = {
+        "model": "new-model",
+        "provider": "new-provider",
+        "base_url": "https://example.invalid/v1",
+    }
+
+    result = await runner._handle_message(_make_event("/status"))
+
+    assert "**Model:** `new-model` (new-provider)" in result
+    assert "old-provider" not in result
+
+
+@pytest.mark.asyncio
+async def test_status_command_ignores_an_incomplete_override_pair():
+    session_entry = SessionEntry(
+        session_key=build_session_key(_make_source()),
+        session_id="sess-1",
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+        platform=Platform.TELEGRAM,
+        chat_type="dm",
+        total_tokens=0,
+    )
+    runner = _make_runner(session_entry)
+    runner._session_db._db.get_session.return_value = {
+        "model": "completed-model",
+        "billing_provider": "completed-provider",
+    }
+    runner.session_store.get_model_override.return_value = {
+        "model": "partial-model",
+    }
+
+    result = await runner._handle_message(_make_event("/status"))
+
+    assert "**Model:** `completed-model` (completed-provider)" in result
+    assert "partial-model" not in result
 
 
 @pytest.mark.asyncio

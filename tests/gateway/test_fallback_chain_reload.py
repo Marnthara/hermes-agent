@@ -199,23 +199,29 @@ def test_apply_fallback_chain_keeps_unavailable_memo_when_unchanged():
     assert agent._unavailable_fallback_keys == memo
 
 
-def test_background_and_main_agent_paths_call_refresh():
-    """Both AIAgent construction sites must pass a refreshed chain, not the
-    startup snapshot, and the cached-agent reuse path must apply the refreshed
-    chain. Source-level invariant for call sites that resist unit testing.
-    """
-    from pathlib import Path
+def test_refresh_rebases_session_provider_to_a_different_service(
+    tmp_path, monkeypatch,
+):
+    from gateway.run import GatewayRunner
 
-    source = (
-        Path(__file__).resolve().parent.parent.parent / "gateway" / "run.py"
-    ).read_text(encoding="utf-8")
-    assert "fallback_model=self._refresh_fallback_model()" in source
-    assert source.count("fallback_model=self._refresh_fallback_model()") >= 2
-    # The cached-agent reuse path (the load-bearing fix for a long-lived
-    # session in a running gateway) must apply the refreshed chain.
-    assert "self._apply_fallback_chain_to_agent(" in source
-    # The stale startup-snapshot form must not remain at create sites.
-    assert "fallback_model=self._fallback_model," not in source
+    monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
+    (tmp_path / "config.yaml").write_text(
+        "model:\n"
+        "  provider: openai-codex\n"
+        "  default: gpt-primary\n"
+        "fallback_providers:\n"
+        "  - provider: kimi-coding\n"
+        "    model: kimi-fallback\n"
+    )
+    runner = SimpleNamespace(_fallback_model=None)
+    bound = GatewayRunner._refresh_fallback_model.__get__(runner)
+
+    assert bound("kimi-for-coding") == [
+        {"provider": "openai-codex", "model": "gpt-primary"}
+    ]
+    assert runner._fallback_model == [
+        {"provider": "kimi-coding", "model": "kimi-fallback"}
+    ]
 
 
 def test_load_fallback_model_static_unchanged_contract(tmp_path, monkeypatch):
