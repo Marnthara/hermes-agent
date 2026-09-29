@@ -684,6 +684,11 @@ def get_image_cache_dir() -> Path:
     return d
 
 
+# ISO-BMFF stills: iOS sends uncompressed photos as HEIC documents. Brand detection
+# is agent.image_routing's, which transcodes these to PNG before vision sees them.
+_ISOBMFF_IMAGE_MIMES = frozenset({"image/heic", "image/avif"})
+
+
 def _looks_like_image(data: bytes) -> bool:
     """Return True if *data* starts with a known image magic-byte sequence."""
     if len(data) < 4:
@@ -698,7 +703,10 @@ def _looks_like_image(data: bytes) -> bool:
         return True
     if data[:4] == b"RIFF" and len(data) >= 12 and data[8:12] == b"WEBP":
         return True
-    return False
+    if data[4:8] != b"ftyp":
+        return False
+    from agent.image_routing import _sniff_mime_from_bytes
+    return _sniff_mime_from_bytes(data[:16]) in _ISOBMFF_IMAGE_MIMES
 
 
 def cache_image_from_bytes(data: bytes, ext: str = ".jpg") -> str:
