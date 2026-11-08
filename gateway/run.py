@@ -1986,6 +1986,11 @@ def _own_policy_open_startup_violation(config) -> Optional[str]:
 # between the guard check and actual agent creation.
 _AGENT_PENDING_SENTINEL = object()
 
+# Set on a MessageEvent once the pre_gateway_dispatch plugin hook has been
+# offered it, so the hook fires once per inbound message whichever path the
+# message takes (idle: _handle_message · busy: parked at ingress, then drained).
+_PRE_DISPATCH_FIRED_ATTR = "_hermes_pre_dispatch_fired"
+
 
 def _resolve_runtime_agent_kwargs() -> dict:
     """Resolve provider credentials for gateway-created AIAgent instances.
@@ -5512,7 +5517,69 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         self._enqueue_fifo(session_key, event, adapter)
 
+    def _run_pre_gateway_dispatch_hook(self, event: MessageEvent) -> Optional[MessageEvent]:
+        """Offer one user-originated event to the ``pre_gateway_dispatch`` plugin hook.
+
+        Returns ``None`` when a plugin took the message (``{"action": "skip"}``),
+        otherwise the event to continue with: a copy carrying the new text on
+        ``{"action": "rewrite", "text": ...}``, the same object on
+        ``{"action": "allow"}`` or when no plugin has an opinion.  A raising hook
+        never breaks dispatch — the event continues unchanged.
+        """
+        try:
+            from hermes_cli.plugins import invoke_hook as _invoke_hook
+            _hook_results = _invoke_hook(
+                "pre_gateway_dispatch",
+                event=event,
+                gateway=self,
+                session_store=self.session_store,
+            )
+        except Exception as _hook_exc:
+            logger.warning("pre_gateway_dispatch invocation failed: %s", _hook_exc)
+            return event
+
+        for _result in _hook_results:
+            if not isinstance(_result, dict):
+                continue
+            _action = _result.get("action")
+            if _action == "skip":
+                source = event.source
+                logger.info(
+                    "pre_gateway_dispatch skip: reason=%s platform=%s chat=%s",
+                    _result.get("reason"),
+                    source.platform.value if source.platform else "unknown",
+                    source.chat_id or "unknown",
+                )
+                return None
+            if _action == "rewrite":
+                _new_text = _result.get("text")
+                if isinstance(_new_text, str):
+                    return dataclasses.replace(event, text=_new_text)
+                return event
+            if _action == "allow":
+                return event
+        return event
+
     async def _handle_active_session_busy_message(self, event: MessageEvent, session_key: str) -> bool:
+        # --- Plugin dispatch hook, at ingress ---
+        # A message that lands while its session is busy never reaches
+        # _handle_message: the adapter parks it and the running turn later
+        # consumes it directly as its next input.  Without this, plugins never
+        # saw such messages — e.g. a photo sent as a file while the agent was
+        # still answering went to the model instead of the plugin registered to
+        # take it.  Fire the hook here exactly as the idle path does (before
+        # auth), and mark the event so a parked event that is later drained
+        # through _handle_message is not offered to plugins a second time
+        # (upstream settles the same contract — once per inbound message, at
+        # ingress — in e3fdebbf87).
+        if not getattr(event, "internal", False) and not getattr(event, _PRE_DISPATCH_FIRED_ATTR, False):
+            dispatched = self._run_pre_gateway_dispatch_hook(event)
+            if dispatched is None:
+                return True  # a plugin took it — nothing to queue, steer or interrupt
+            if dispatched is not event:
+                event.text = dispatched.text  # rewrite: the adapter parks this same object
+            setattr(event, _PRE_DISPATCH_FIRED_ATTR, True)
+
         # --- Authorization gate (#17775) ---
         # The cold path (_handle_message) checks _is_user_authorized before
         # creating a session.  The busy path must enforce the same check;
@@ -9296,39 +9363,16 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         #   {"action": "allow"}   /   None          -> normal dispatch
         # Hook runs BEFORE auth so plugins can handle unauthorized senders
         # (e.g. customer handover ingest) without triggering the pairing flow.
-        if not is_internal:
-            try:
-                from hermes_cli.plugins import invoke_hook as _invoke_hook
-                _hook_results = _invoke_hook(
-                    "pre_gateway_dispatch",
-                    event=event,
-                    gateway=self,
-                    session_store=self.session_store,
-                )
-            except Exception as _hook_exc:
-                logger.warning("pre_gateway_dispatch invocation failed: %s", _hook_exc)
-                _hook_results = []
-
-            for _result in _hook_results:
-                if not isinstance(_result, dict):
-                    continue
-                _action = _result.get("action")
-                if _action == "skip":
-                    logger.info(
-                        "pre_gateway_dispatch skip: reason=%s platform=%s chat=%s",
-                        _result.get("reason"),
-                        source.platform.value if source.platform else "unknown",
-                        source.chat_id or "unknown",
-                    )
-                    return None
-                if _action == "rewrite":
-                    _new_text = _result.get("text")
-                    if isinstance(_new_text, str):
-                        event = dataclasses.replace(event, text=_new_text)
-                        source = event.source
-                    break
-                if _action == "allow":
-                    break
+        # It fires once per inbound message: an event that arrived while its
+        # session was busy already had it fired at ingress by
+        # _handle_active_session_busy_message, so a parked event drained
+        # through here later must not be offered to plugins a second time.
+        if not is_internal and not getattr(event, _PRE_DISPATCH_FIRED_ATTR, False):
+            event = self._run_pre_gateway_dispatch_hook(event)
+            if event is None:
+                return None
+            setattr(event, _PRE_DISPATCH_FIRED_ATTR, True)
+            source = event.source
 
         if is_internal:
             pass
